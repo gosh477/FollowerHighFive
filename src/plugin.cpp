@@ -747,7 +747,7 @@ namespace
 		static void Read(RE::TESTopic* topic, RE::TESTopicInfo* info, RE::Actor* follower)
 		{
 			auto&      count = tally[topic];
-			const auto item = info->GetDialogueData(follower);
+			auto       item = info->GetDialogueData(follower);  // not const: the list has no working const iterator
 			++count.total;
 			for (const auto response : item.responses) {
 				if (!response || !hf::SoundsPleased(response->text.c_str() ? response->text.c_str() : ""))
