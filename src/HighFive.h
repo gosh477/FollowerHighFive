@@ -80,6 +80,29 @@ namespace hf
 		Vec3 start, beside, exit;  // feet positions
 	};
 
+	// Turns the follower to face the player before the high five. Ignores small angles, and eases in and
+	// out, because a body that keeps pivoting to track someone looks like a statue on a turntable.
+	class Turner
+	{
+	public:
+		// Returns how far to turn this frame. allowed = false brings any turn to a gentle stop.
+		float Step(float diff, bool allowed, float dt)
+		{
+			if (!turning && std::fabs(diff) > 0.45f)
+				turning = true;
+			if (!allowed || std::fabs(diff) < 0.05f)
+				turning = false;
+			const float want = turning ? std::clamp(diff * 3.0f, -2.2f, 2.2f) : 0.0f;
+			speed += std::clamp(want - speed, -9.0f * dt, 9.0f * dt);
+			return speed * dt;
+		}
+		void Reset() { *this = {}; }
+
+	private:
+		float speed{ 0 };
+		bool  turning{ false };
+	};
+
 	class HighFive
 	{
 	public:
@@ -92,6 +115,11 @@ namespace hf
 		bool  LockedOn() const { return Active(); }
 
 		bool Steering() const { return steering; }
+		// The follower only turns while the player is still walking up. After that the feet stay planted.
+		bool FollowerMayTurn(const Input& in) const
+		{
+			return phase == Phase::kOffer && !steering && Length(Flat(in.follower.feet - in.player.feet)) > 170.0f;
+		}
 		Vec3 SteerDirection() const { return steerDir; }
 
 		// The walk that would be used if the takeover began right now.
@@ -275,7 +303,11 @@ namespace hf
 		Vec3 Contact(const Input& in) const
 		{
 			Vec3 c = (in.player.shoulder + in.follower.shoulder) * 0.5f;
-			c.z += cfg.palmHeight;
+			// Shoulder to shoulder there is no room in front, so meet higher up instead of folding the arms.
+			const float half = ShoulderGap(in) * 0.5f;
+			const float room = std::max(in.player.reach, in.follower.reach) * 0.5f;
+			const float lift = std::sqrt(std::max(0.0f, room * room - half * half)) + in.player.palm;
+			c.z += half < room ? std::max(cfg.palmHeight, lift) : cfg.palmHeight;
 			return c;
 		}
 

@@ -22,14 +22,14 @@ namespace hf
 
 		constexpr std::string_view good[] = {
 			"well done", "good work", "nice work", "fine work", "nicely done", "well fought", "good fight", "well struck",
-			"good job", "nice job", "impressive", "excellent", "victory", "good team", "great team", "fine team", "was fun",
+			"good job", "nice job", "impressive", "excellent", "victory is ours", "good team", "great team", "fine team", "was fun",
 			"ha", "haha", "hah", "not bad", "too easy", "that was easy", "proud", "fantastic", "magnificent", "splendid",
 			"glad youre", "glad you are", "youre good", "got them", "got him", "we won", "we did it", "nothing to it",
 			"like old times", "honor to fight", "fight well", "fought well", "no match for", "never stood a chance", "stood no chance"
 		};
 		constexpr std::string_view bad[] = {
 			"sorry", "cant", "dont", "wont", "not good", "no good", "buy", "sell", "coin", "gold", "septims", "need something", "leave me",
-			"goodbye", "farewell", "die", "wounded", "hurt", "careful", "thief", "jarl", "mother", "father"
+			"goodbye", "farewell", "alduin", "die", "wounded", "hurt", "careful", "thief", "jarl", "mother", "father"
 		};
 		auto has = [&](std::string_view w) { return t.find(" " + std::string(w) + " ") != std::string::npos; };
 		return line.find('?') == std::string_view::npos && std::ranges::any_of(good, has) && std::ranges::none_of(bad, has);

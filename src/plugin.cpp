@@ -46,6 +46,7 @@ namespace
 	hf::Vec3                 g_steerDir;           // main thread only
 	bool                     g_wasRunning{ true };
 	bool                     g_canSteer{ false };
+	hf::Turner               g_turner;
 	std::atomic<int>         g_playerPoses{ 0 };    // how often the animation hooks ran, for the log
 	std::atomic<int>         g_followerPoses{ 0 };
 
@@ -361,20 +362,25 @@ namespace
 			RE::SendHUDMessage::ShowHUDMessage(text);
 	}
 
-	void FacePlayer(RE::Actor* follower, RE::PlayerCharacter* player, float dt)
+	// Eyes stay on the player throughout. The body only turns while mayTurn is set.
+	void FacePlayer(RE::Actor* follower, RE::PlayerCharacter* player, bool mayTurn, float dt)
 	{
 		if (const auto process = follower->GetActorRuntimeData().currentProcess) {
 			auto eyes = player->GetPosition();
 			eyes.z += player->GetHeight() * 0.92f;
 			process->SetHeadtrackTarget(follower, eyes);
 		}
-		if (!g_config.turnFollower || follower->IsMoving())
+		if (!g_config.turnFollower || follower->IsMoving()) {
+			g_turner.Reset();
 			return;
-		const auto to = player->GetPosition() - follower->GetPosition();
-		float      diff = std::remainder(std::atan2(to.x, to.y) - follower->GetAngleZ(), 6.2831853f);
-		if (std::fabs(diff) > 0.15f)
-			follower->SetHeading(follower->GetAngleZ() + std::clamp(diff, -4.0f * dt, 4.0f * dt));
+		}
+		const auto  to = player->GetPosition() - follower->GetPosition();
+		const float diff = std::remainder(std::atan2(to.x, to.y) - follower->GetAngleZ(), 6.2831853f);
+		const float turn = g_turner.Step(diff, mayTurn, dt);
+		if (std::fabs(turn) > 0.0001f)
+			follower->SetHeading(follower->GetAngleZ() + turn);
 	}
+
 
 	// How far a hand is from where we put it last frame. Large = another mod or the game moved it.
 	void LogHandError(const char* who, RE::Actor* actor, const hf::PalmGoal& goal)
@@ -750,14 +756,18 @@ namespace
 			auto       item = info->GetDialogueData(follower);  // not const: the list has no working const iterator
 			++count.total;
 			for (const auto response : item.responses) {
-				if (!response || !hf::SoundsPleased(response->text.c_str() ? response->text.c_str() : ""))
+				const char* text = response ? response->text.c_str() : nullptr;
+				if (!text)
 					continue;
-				++count.good;
-				if (logged < 40) {
+				const bool fits = hf::SoundsPleased(text);
+				if (logged < 150) {
 					++logged;
-					log::info("  could say: \"{}\" ({:08X})", response->text.c_str(), topic->GetFormID());
+					log::info("  {} \"{}\" ({:08X})", fits ? "suits: " : "line:  ", text, topic->GetFormID());
 				}
-				break;
+				if (fits) {
+					++count.good;
+					break;
+				}
 			}
 		}
 
@@ -900,6 +910,7 @@ namespace
 		hf::Event event;
 		hf::Vec3  spot;
 		bool      steer = false;
+		bool      mayTurn = false;
 		{
 			const std::scoped_lock l(g_lock);
 			in.playerFree = in.playerFree && g_playerBody;
@@ -912,12 +923,14 @@ namespace
 			phase = g_highFive.GetPhase();
 			spot = g_highFive.player.goal.point;
 			steer = g_highFive.Steering();
+			mayTurn = g_highFive.FollowerMayTurn(in);
 			g_steerDir = g_highFive.SteerDirection();
 		}
 
 		static float    steerSeconds = 0.0f;
 		static float    steerWalked = 0.0f, steerAlong = 0.0f;  // distance covered, and how much of it was where we aimed
-		static hf::Vec3 steerLast, steerPrevious;
+		static hf::Vec3 steerLast, steerPrevious, followerFrom;
+		static float    followerAngle = 0.0f;
 		if (steer && !g_steering) {
 			if (const auto controls = RE::PlayerControls::GetSingleton())
 				g_wasRunning = controls->data.running;
@@ -926,6 +939,10 @@ namespace
 			steerWalked = steerAlong = 0.0f;
 			steerLast = From(player->GetPosition());
 			steerPrevious = g_steerDir;
+			if (follower) {
+				followerFrom = From(follower->GetPosition());
+				followerAngle = follower->GetAngleZ();
+			}
 			const auto camera = RE::PlayerCamera::GetSingleton();
 			const auto forward = CameraForward().value_or(hf::Vec3{});
 			const float yaw = camera ? camera->GetRuntimeData2().yaw : 0.0f;
@@ -936,6 +953,9 @@ namespace
 			ReleaseControls();
 			log::info("Guided walk ended after {:.1f}s. Walked {:.0f} units at {:.0f} per second, {:.0f}% in the steered direction", steerSeconds,
 				steerWalked, steerWalked / std::max(steerSeconds, 0.01f), 100.0f * steerAlong / std::max(steerWalked, 1.0f));
+			if (follower)
+				log::info("Meanwhile the follower turned {:.0f} degrees and moved {:.0f} units",
+					std::fabs(std::remainder(follower->GetAngleZ() - followerAngle, 6.2831853f)) * 57.29578f, hf::Length(From(follower->GetPosition()) - followerFrom));
 		}
 		if (steer) {
 			steerSeconds += dt;
@@ -970,8 +990,10 @@ namespace
 			LogHandError("Player", player, playerGoal);
 		}
 
-		if (follower && (phase == hf::Phase::kOffer || phase == hf::Phase::kSwing))
-			FacePlayer(follower.get(), player, in.dt);
+		if (follower && phase >= hf::Phase::kOffer)
+			FacePlayer(follower.get(), player, mayTurn, in.dt);
+		else
+			g_turner.Reset();
 
 		switch (event) {
 		case hf::Event::kOffered:

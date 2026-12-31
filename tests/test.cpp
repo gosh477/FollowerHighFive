@@ -205,11 +205,12 @@ void TestFingers()
 }
 
 // Player pushes toward the follower from any angle and speed; once guided, only the steering moves them.
-struct Walk { bool took{}, contact{}, missed{}, released{}; float gap{ 99 }, nearest{ 999 }, takeAt{}, past{ -999 }, side{}, seconds{}; };
+struct Walk { bool took{}, contact{}, missed{}, released{}; float gap{ 99 }, nearest{ 999 }, takeAt{}, pivot{}, past{ -999 }, side{}, seconds{}; };
 Walk Guided(float approach, float runSpeed, float walkSpeed, float turnRate, float fps, float scale, bool wall = false)
 {
 	HighFive h;
 	Walk     r;
+	float    lockedYaw = 0;
 	const float dt = 1 / fps;
 	Vec3  pos{ std::sin(approach) * -400, std::cos(approach) * -400, 0 };
 	float heading = approach, speed = 0;
@@ -232,7 +233,12 @@ Walk Guided(float approach, float runSpeed, float walkSpeed, float turnRate, flo
 		const Vec3 face = Normalize(Vec3{ pos.x, pos.y, 0 });
 		auto rig = [&](Vec3 at, Vec3 f, float s) { return MakeArm(at + Cross(f, { 0, 0, 1 }) * (17 * s) + Vec3{ 0, 0, 105 * s }, -std::atan2(f.x, f.y), s, false); };
 		static Vec3 fface;
-		if (h.GetPhase() <= Phase::kSwing) fface = face;
+		static Turner turner;
+		if (t == 0) { fface = Vec3{ face.y, -face.x, 0 }; turner.Reset(); }  // starts side-on
+		const float yaw = std::atan2(fface.x, fface.y) + turner.Step(std::remainder(std::atan2(face.x, face.y) - std::atan2(fface.x, fface.y), 6.2831853f), h.FollowerMayTurn(in), dt);
+		if (h.GetPhase() >= Phase::kOffer) fface = { std::sin(yaw), std::cos(yaw), 0 };
+		if (h.Steering()) r.pivot = std::max(r.pivot, std::fabs(yaw - lockedYaw));
+		else if (!r.released) lockedYaw = yaw;
 		const Arm pa = rig(pos, fwd, 1), fa = rig({}, fface, scale);
 		auto body = [](const Arm& a, Vec3 feet, Vec3 f) { return Body{ (a.parent * a.upper).pos, feet, f, ArmReach(a), Length(MeasurePalm(a).centre) * a.parent.scale }; };
 		in.player = body(pa, pos, fwd);
@@ -267,6 +273,7 @@ void TestGuided()
 								std::printf("  %4.1f %4.0f %4.0f %4.0f | %d %d  %.2f  %4.0f %4.0f  %.1f\n", ang, run, walk, turn, w.took, w.contact, w.gap, w.nearest, w.past, w.seconds);
 							Check(w.took && w.contact && !w.missed, "guided walk connects");
 							Check(w.gap < 0.5f, "guided palms meet");
+							Check(w.pivot < 0.02f, "follower's feet stay planted during the high five");
 							Check(w.nearest > 33.0f, "doesn't walk into the follower");
 							Check(w.past > 55.0f && w.past < 90.0f, "lets go just past the follower");
 						}
@@ -278,7 +285,7 @@ void TestPraise()
 {
 	for (const char* s : { "Well done!", "Ha! Too easy.", "That was fun.", "You fight well, friend.", "Not bad." })
 		Check(SoundsPleased(s), s);
-	for (const char* s : { "Will do.", "What do you need?", "I have nothing to say.", "", "Shall we go?", "That's not good.", "Sorry, not bad news I hope.", "Hall of the Dead.", "Haha, got any gold?" })
+	for (const char* s : { "Will do.", "What do you need?", "I have nothing to say.", "", "Shall we go?", "That's not good.", "Sorry, not bad news I hope.", "Alduin's victory nears!", "Hall of the Dead.", "Haha, got any gold?" })
 		Check(!SoundsPleased(s), s);
 }
 
