@@ -14,6 +14,7 @@
 
 #include "ClapSound.h"
 #include "HighFiveConfig.h"
+#include "Praise.h"
 
 #include <atomic>
 #include <format>
@@ -44,6 +45,7 @@ namespace
 	std::atomic<bool>        g_steering{ false };  // the guided walk has the controls
 	hf::Vec3                 g_steerDir;           // main thread only
 	bool                     g_wasRunning{ true };
+	bool                     g_canSteer{ false };
 	std::atomic<int>         g_playerPoses{ 0 };    // how often the animation hooks ran, for the log
 	std::atomic<int>         g_followerPoses{ 0 };
 
@@ -266,7 +268,7 @@ namespace
 		mine[2] = bones->hand->local.rotate;
 
 		if (g_config.openHand)
-			OpenHand(*bones, pose.weight);
+			OpenHand(*bones, hf::Smooth(pose.weight * 2.0f));
 
 		RE::NiUpdateData update;
 		update.time = 0.0f;
@@ -429,17 +431,135 @@ namespace
 		return *forward * move.y + hf::Cross(*forward, { 0, 0, 1 }) * move.x;
 	}
 
-	// Replaces the player's movement input with ours. Looking around still works.
-	void ApplySteering()
+	// The guided walk works by standing in for the player's own input. Movement keys are held back and an
+	// analog stick push toward the lane is fed in instead, before the game or any other mod sees the events.
+	// Movement mods rebuild the direction from these events, so changing it any later gets undone.
+	struct InputHook
 	{
-		const auto controls = RE::PlayerControls::GetSingleton();
-		const auto forward = CameraForward();
-		if (!controls || !forward)
-			return;
-		controls->data.moveInputVec.x = hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 }));
-		controls->data.moveInputVec.y = hf::Dot(g_steerDir, *forward);
-		controls->data.running = false;
-	}
+		using Source = RE::BSTEventSource<RE::InputEvent*>;
+
+		static bool Install()
+		{
+			REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(67315, 68617), 0x7B };
+			if (*reinterpret_cast<const std::uint8_t*>(site.address()) != 0xE8) {
+				log::error("Input hook: unexpected code at the call site, guided walk is off");
+				return false;
+			}
+			original = site.write_call<5>(Dispatch);
+			log::info("Input hook installed");
+			return true;
+		}
+
+		static bool IsMovement(RE::InputEvent* event)
+		{
+			if (const auto stick = event->AsThumbstickEvent())
+				return stick->IsLeft();
+			const auto names = RE::UserEvents::GetSingleton();
+			if (!names || !event->AsButtonEvent())
+				return false;
+			const auto& name = event->QUserEvent();
+			for (const auto* blocked : { &names->forward, &names->back, &names->strafeLeft, &names->strafeRight, &names->sprint,
+					 &names->run, &names->jump, &names->sneak, &names->autoMove })
+				if (name == *blocked)
+					return true;
+			return false;
+		}
+
+		static bool IsDirectionKey(RE::InputEvent* event)
+		{
+			const auto  names = RE::UserEvents::GetSingleton();
+			const auto& name = event->QUserEvent();
+			return names && (name == names->forward || name == names->back || name == names->strafeLeft || name == names->strafeRight);
+		}
+
+		static RE::ThumbstickEvent* Stick(float x, float y)
+		{
+			alignas(RE::ThumbstickEvent) static std::byte memory[sizeof(RE::ThumbstickEvent)]{};
+			const auto stick = reinterpret_cast<RE::ThumbstickEvent*>(memory);
+			static bool built = false;
+			if (!built) {
+				built = true;
+				SKSE::stl::emplace_vtable<RE::ThumbstickEvent>(stick);
+				stick->eventType = RE::INPUT_EVENT_TYPE::kThumbstick;
+			}
+			const auto names = RE::UserEvents::GetSingleton();
+			stick->Init(RE::ThumbstickEvent::InputType::kLeftThumbstick, RE::INPUT_DEVICE::kGamepad, x, y, names ? names->move : RE::BSFixedString("Move"));
+			stick->next = nullptr;
+			return stick;
+		}
+
+		static void Dispatch(Source* source, RE::InputEvent* const* events)
+		{
+			static bool walking = false;
+			const bool  steer = g_steering;
+			if (!steer && !walking) {
+				original(source, events);
+				return;
+			}
+			const bool first = steer && !walking;
+			walking = steer;
+
+			RE::ThumbstickEvent* stick = Stick(0.0f, 0.0f);  // centred once at the end, so nothing keeps walking
+			if (const auto forward = CameraForward(); steer && forward)
+				stick = Stick(hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 })) * g_config.walkInput, hf::Dot(g_steerDir, *forward) * g_config.walkInput);
+
+			// Relink the list without the player's movement, and put everything back afterwards.
+			struct Undo
+			{
+				RE::InputEvent*  event;
+				RE::InputEvent*  next;
+				RE::ButtonEvent* changed;
+				float            value, held;
+			};
+			static std::vector<Undo> undo;
+			undo.clear();
+			RE::InputEvent*  head = nullptr;
+			RE::InputEvent** link = &head;
+			for (auto e = events ? *events : nullptr; e; e = e->next)
+				undo.push_back({ e, e->next, nullptr, 0.0f, 0.0f });
+			for (auto& u : undo) {
+				const auto button = u.event->AsButtonEvent();
+				const bool pressed = button && button->IsPressed();
+				// Key releases always go through, so no mod is left thinking a key is still down.
+				if (IsMovement(u.event) && (pressed || !button)) {
+					if (steer && !first)
+						continue;
+					if (!button) {
+						if (steer)
+							continue;
+					} else if (steer || IsDirectionKey(u.event)) {
+						// First frame: report held keys as let go. Last frame: report direction keys as
+						// freshly pressed, so walking on works without pressing them again.
+						auto& data = button->GetRuntimeData();
+						u.changed = button;
+						u.value = data.value;
+						u.held = data.heldDownSecs;
+						data.value = steer ? 0.0f : data.value;
+						data.heldDownSecs = steer ? std::max(data.heldDownSecs, 0.01f) : 0.0f;
+					}
+				}
+				*link = u.event;
+				link = &u.event->next;
+			}
+			// On the last frame a real stick, if there is one, comes after ours and wins.
+			if (steer) {
+				*link = stick;
+			} else {
+				stick->next = head;
+				head = stick;
+			}
+			original(source, &head);
+			for (auto& u : undo) {
+				u.event->next = u.next;
+				if (u.changed) {
+					u.changed->GetRuntimeData().value = u.value;
+					u.changed->GetRuntimeData().heldDownSecs = u.held;
+				}
+			}
+		}
+
+		static inline REL::Relocation<void(Source*, RE::InputEvent* const*)> original;
+	};
 
 	void ReleaseControls()
 	{
@@ -447,7 +567,6 @@ namespace
 			return;
 		if (const auto controls = RE::PlayerControls::GetSingleton()) {
 			controls->data.running = g_wasRunning;
-			controls->data.moveInputVec = {};
 		}
 	}
 
@@ -492,6 +611,25 @@ namespace
 
 	// ------------------------------------------------------------ voice
 
+	bool SayTopic(RE::Actor* follower, RE::TESTopic* topic)
+	{
+		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		const auto policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
+		if (!policy)
+			return false;
+		const auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(follower->GetFormType()), follower);
+		const auto args = RE::MakeFunctionArguments(static_cast<RE::TESTopic*>(topic), static_cast<RE::Actor*>(nullptr), false);
+		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
+		log::info("Voice line from topic {:08X}", topic->GetFormID());
+		return vm->DispatchMethodCall(handle, "ObjectReference", "Say", args, callback);
+	}
+
+	bool CanSay(const RE::TESTopicInfo* line, RE::Actor* follower, RE::PlayerCharacter* player)
+	{
+		// Unconditioned lines have no voice check, so there may be no audio for this follower.
+		return line && line->objConditions.head && line->objConditions.IsTrue(follower, player);
+	}
+
 	// Has the follower say one of the game's own lines of this kind, if their voice has one that fits.
 	bool Speak(RE::Actor* follower, RE::PlayerCharacter* player, RE::DIALOGUE_DATA::Subtype kind)
 	{
@@ -511,9 +649,7 @@ namespace
 			if (topic->ownerQuest && !topic->ownerQuest->IsRunning())
 				continue;
 			for (std::uint32_t i = 0; i < topic->numTopicInfos && !pick; ++i) {
-				const auto line = topic->topicInfos[i];
-				// Unconditioned lines have no voice check, so there may be no audio for this follower.
-				if (line && line->objConditions.head && line->objConditions.IsTrue(follower, player))
+				if (CanSay(topic->topicInfos[i], follower, player))
 					pick = topic;
 			}
 			if (pick)
@@ -523,23 +659,131 @@ namespace
 			log::info("No fitting voice line among {} topics", list.size());
 			return false;
 		}
-		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-		const auto policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
-		if (!policy)
-			return false;
-		const auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(follower->GetFormType()), follower);
-		const auto args = RE::MakeFunctionArguments(static_cast<RE::TESTopic*>(pick), static_cast<RE::Actor*>(nullptr), false);
-		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
-		log::info("Voice line from topic {:08X}", pick->GetFormID());
-		return vm->DispatchMethodCall(handle, "ObjectReference", "Say", args, callback);
+		return SayTopic(follower, pick);
 	}
+
+	// Finds lines that suit a high five by reading what this follower could say. Only everyday chatter is
+	// considered, never quest dialogue. The search is spread over the frames while the hand is up.
+	class Praise
+	{
+	public:
+		static void Scan(RE::Actor* follower, RE::PlayerCharacter* player)
+		{
+			if (!g_config.voice)
+				return;
+			const auto id = follower->GetFormID();
+			if (id != owner) {
+				owner = id;
+				next = 0;
+				line = 0;
+				logged = 0;
+				tally.clear();
+				if (topics.empty())
+					Collect();
+			}
+			int checks = 400, reads = 4;
+			while (next < topics.size() && checks > 0 && reads > 0) {
+				const auto topic = topics[next];
+				if (!topic->ownerQuest || topic->ownerQuest->IsRunning()) {
+					for (; line < topic->numTopicInfos && checks > 0 && reads > 0; ++line, --checks) {
+						const auto info = topic->topicInfos[line];
+						if (!CanSay(info, follower, player))
+							continue;
+						--reads;
+						Read(topic, info, follower);
+					}
+					if (line < topic->numTopicInfos)
+						return;  // carry on next frame
+				}
+				line = 0;
+				if (++next == topics.size())
+					Report(follower);
+			}
+		}
+
+		// The game picks the line within a topic, so only use topics where most of the choices fit.
+		static void Say(RE::Actor* follower, RE::PlayerCharacter* player, unsigned roll)
+		{
+			if (!g_config.voice || follower->GetFormID() != owner)
+				return;
+			std::vector<RE::TESTopic*> fits;
+			for (const auto& [topic, count] : tally) {
+				if (count.good * 10 < count.total * 6)
+					continue;
+				for (std::uint32_t i = 0; i < topic->numTopicInfos; ++i) {
+					if (CanSay(topic->topicInfos[i], follower, player)) {
+						fits.push_back(topic);
+						break;
+					}
+				}
+			}
+			if (fits.empty())
+				log::info("No line suits a high five, staying quiet");
+			else
+				SayTopic(follower, fits[roll % fits.size()]);
+		}
+
+	private:
+		struct Count
+		{
+			int good{ 0 }, total{ 0 };
+		};
+
+		static void Collect()
+		{
+			using enum RE::DIALOGUE_DATA::Subtype;
+			const auto data = RE::TESDataHandler::GetSingleton();
+			if (!data)
+				return;
+			for (const auto topic : data->GetFormArray<RE::TESTopic>()) {
+				if (!topic || !topic->topicInfos)
+					continue;
+				const auto kind = topic->data.subtype.get();
+				if (kind == kCombatToNormal || kind == kHello || kind == kIdle || kind == kObserveCombat || kind == kAllyKilled || kind == kTaunt)
+					topics.push_back(topic);
+			}
+		}
+
+		static void Read(RE::TESTopic* topic, RE::TESTopicInfo* info, RE::Actor* follower)
+		{
+			auto&      count = tally[topic];
+			const auto item = info->GetDialogueData(follower);
+			++count.total;
+			for (const auto response : item.responses) {
+				if (!response || !hf::SoundsPleased(response->text.c_str() ? response->text.c_str() : ""))
+					continue;
+				++count.good;
+				if (logged < 40) {
+					++logged;
+					log::info("  could say: \"{}\" ({:08X})", response->text.c_str(), topic->GetFormID());
+				}
+				break;
+			}
+		}
+
+		static void Report(RE::Actor* follower)
+		{
+			int lines = 0, good = 0;
+			for (const auto& [topic, count] : tally) {
+				lines += count.total;
+				good += count.good;
+			}
+			log::info("{} has {} everyday lines, {} suit a high five", follower->GetName(), lines, good);
+		}
+
+		static inline RE::FormID                      owner{ 0 };
+		static inline std::vector<RE::TESTopic*>      topics;
+		static inline std::size_t                     next{ 0 };
+		static inline std::uint32_t                   line{ 0 };
+		static inline int                             logged{ 0 };
+		static inline std::map<RE::TESTopic*, Count>  tally;
+	};
 
 	void Tick(RE::PlayerCharacter* player, float dt)
 	{
 		static bool        ticked = false;
 		static bool        testing = false;   // this attempt came from the test key
 		static float       waited = 0.0f;
-		static float       offered = 0.0f;
 		static bool        checkPlayer = false;
 		static bool        afterFight = false;
 		static std::string lastWhy;
@@ -550,17 +794,18 @@ namespace
 		if (!ticked) {
 			ticked = true;
 			log::info("Running. Test key code is {}", g_config.testKey);
+			// Done this late so it wraps every other mod's hook on the same spot.
+			g_canSteer = InputHook::Install();
 		}
 		PollTestKey();
 		const bool forced = g_forced.exchange(false);
 
 		hf::Phase phase;
-		hf::PalmGoal playerGoal, followerGoal;
+		hf::PalmGoal playerGoal;
 		{
 			const std::scoped_lock l(g_lock);
 			phase = g_highFive.GetPhase();
 			playerGoal = g_highFive.player.goal;
-			followerGoal = g_highFive.follower.goal;
 		}
 		if (forced) {
 			log::info("Test key pressed");
@@ -631,7 +876,7 @@ namespace
 		static bool  clear = false;
 		static float recheck = 0.0f;
 		recheck -= dt;
-		if (phase == hf::Phase::kOffer && g_config.play.takeover && !g_steering) {
+		if (phase == hf::Phase::kOffer && g_config.play.takeover && g_canSteer && !g_steering) {
 			if (recheck <= 0.0f) {
 				recheck = 0.1f;
 				hf::Plan plan;
@@ -671,13 +916,16 @@ namespace
 		}
 
 		static float    steerSeconds = 0.0f;
-		static hf::Vec3 steerFrom;
+		static float    steerWalked = 0.0f, steerAlong = 0.0f;  // distance covered, and how much of it was where we aimed
+		static hf::Vec3 steerLast, steerPrevious;
 		if (steer && !g_steering) {
 			if (const auto controls = RE::PlayerControls::GetSingleton())
 				g_wasRunning = controls->data.running;
 			player->GetPlayerFlags().isSprinting = false;
 			steerSeconds = 0.0f;
-			steerFrom = From(player->GetPosition());
+			steerWalked = steerAlong = 0.0f;
+			steerLast = From(player->GetPosition());
+			steerPrevious = g_steerDir;
 			const auto camera = RE::PlayerCamera::GetSingleton();
 			const auto forward = CameraForward().value_or(hf::Vec3{});
 			const float yaw = camera ? camera->GetRuntimeData2().yaw : 0.0f;
@@ -686,11 +934,20 @@ namespace
 			g_steering = true;
 		} else if (!steer && g_steering) {
 			ReleaseControls();
-			log::info("Guided walk ended after {:.1f}s and {:.0f} units", steerSeconds, hf::Length(From(player->GetPosition()) - steerFrom));
+			log::info("Guided walk ended after {:.1f}s. Walked {:.0f} units at {:.0f} per second, {:.0f}% in the steered direction", steerSeconds,
+				steerWalked, steerWalked / std::max(steerSeconds, 0.01f), 100.0f * steerAlong / std::max(steerWalked, 1.0f));
 		}
 		if (steer) {
 			steerSeconds += dt;
-			ApplySteering();
+			if (const auto controls = RE::PlayerControls::GetSingleton())
+				controls->data.running = false;
+			const auto here = From(player->GetPosition());
+			auto       step = here - steerLast;
+			step.z = 0;
+			steerWalked += hf::Length(step);
+			steerAlong += hf::Dot(step, steerPrevious);
+			steerLast = here;
+			steerPrevious = g_steerDir;
 		}
 		g_awake = phase != hf::Phase::kIdle;
 		if (phase == hf::Phase::kIdle) {
@@ -704,20 +961,13 @@ namespace
 			g_followerBody.reset();
 		}
 
-		// One second into an offer, and one frame after contact, record whether the arms obeyed.
+		// While the hand is up there is time to look for something nice to say.
 		if (phase == hf::Phase::kOffer && follower) {
-			const float before = offered;
-			offered += dt;
-			if (before < 1.0f && offered >= 1.0f)
-				LogHandError("Follower", follower.get(), followerGoal);
-		} else {
-			offered = 0.0f;
+			Praise::Scan(follower.get(), player);
 		}
 		if (checkPlayer) {
 			checkPlayer = false;
 			LogHandError("Player", player, playerGoal);
-			if (follower)
-				LogHandError("Follower", follower.get(), followerGoal);
 		}
 
 		if (follower && (phase == hf::Phase::kOffer || phase == hf::Phase::kSwing))
@@ -740,7 +990,7 @@ namespace
 			else
 				clap::Play(static_cast<unsigned>(random()));
 			if (follower)
-				Speak(follower.get(), player, RE::DIALOGUE_DATA::Subtype::kAgree);
+				Praise::Say(follower.get(), player, static_cast<unsigned>(random()));
 			break;
 		case hf::Event::kMissed:
 			Say("Missed!");
@@ -815,9 +1065,6 @@ namespace
 	public:
 		RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* events, RE::BSTEventSource<RE::InputEvent*>*) override
 		{
-			// Runs every frame, after the game has read the movement keys.
-			if (g_steering)
-				ApplySteering();
 			const auto ui = RE::UI::GetSingleton();
 			if (!events || !g_config.testKey || !ui || ui->GameIsPaused() || ui->IsMenuOpen(RE::Console::MENU_NAME))
 				return RE::BSEventNotifyControl::kContinue;
@@ -872,7 +1119,7 @@ namespace
 
 SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 {
-	SKSE::Init(a_skse);
+	SKSE::Init(a_skse, { .trampoline = true, .trampolineSize = 32 });
 	if (REL::Module::IsVR()) {
 		log::critical("Skyrim VR is not supported");
 		return false;

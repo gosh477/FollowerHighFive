@@ -17,6 +17,7 @@ namespace hf
 		bool          turnFollower{ true };
 		bool          messages{ true };
 		float         cameraShake{ 0.15f };
+		float         walkInput{ 0.5f };  // how far the stand-in stick is pushed
 		float         clapVolume{ 0.8f };
 		bool          openHand{ true };
 		bool          voice{ true };
@@ -65,6 +66,7 @@ namespace hf
 			number("fLeadFeet", c.play.leadFeet, 0.5f, 10);
 			number("fExitFeet", c.play.exitFeet, 0, 10);
 			number("fLaneOffset", c.play.laneOffset, 35, 80);
+			number("fWalkInput", c.walkInput, 0.2f, 1);
 			number("fClapVolume", c.clapVolume, 0, 1);
 			flag("bOpenHand", c.openHand);
 			flag("bVoice", c.voice);
