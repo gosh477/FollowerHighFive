@@ -37,9 +37,9 @@ Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHi
 | Palms miss | Note your race, theirs, and whether you use a custom skeleton |
 
 ## Files
-- `src/Math.h`: arm IK
+- `src/HighFiveMath.h`: arm IK
 - `src/HighFive.h`: when to offer, swing and release
 - `src/plugin.cpp`: hooks into Skyrim
-- `tests/test.cpp`: runs without the game: `g++ -std=c++20 -Isrc tests/test.cpp`
+- `tests/test.cpp`: runs without the game: `g++ -std=c++20 tests/test.cpp`
 
 CommonLibSSE-NG is GPL-3.0 with exceptions. Read its `EXCEPTIONS.md` before you publish.
