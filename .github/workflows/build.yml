@@ -1,0 +1,21 @@
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get CommonLibSSE-NG
+        run: git clone --depth 1 --branch v22.8.0 --recurse-submodules --shallow-submodules https://github.com/alandtse/CommonLibVR.git lib/commonlibsse-ng
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+      - run: xmake f -y -p windows -a x64 -m releasedbg
+      - run: xmake build -y FollowerHighFive
+      - run: Copy-Item build/windows/x64/releasedbg/FollowerHighFive.dll dist/SKSE/Plugins/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FollowerHighFive
+          path: dist
