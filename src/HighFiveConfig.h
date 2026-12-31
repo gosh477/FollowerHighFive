@@ -13,7 +13,7 @@ namespace hf
 	{
 		Settings      play;
 		std::uint32_t testKey{ 35 };  // DirectInput scan code, 35 = H, 0 = off
-		int           applyStage{ 0 };
+		int           applyStage{ 2 };
 		bool          turnFollower{ true };
 		bool          messages{ true };
 		float         cameraShake{ 0.15f };
@@ -61,7 +61,7 @@ namespace hf
 			number("fCameraShake", c.cameraShake, 0, 2);
 			float key_ = static_cast<float>(c.testKey), stage = static_cast<float>(c.applyStage);
 			number("iTestKey", key_, 0, 255);
-			number("iApplyStage", stage, 0, 1);
+			number("iApplyStage", stage, 0, 2);
 			c.testKey = static_cast<std::uint32_t>(key_);
 			c.applyStage = static_cast<int>(stage);
 			flag("bTurnFollower", c.turnFollower);

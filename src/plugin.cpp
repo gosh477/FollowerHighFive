@@ -78,42 +78,112 @@ namespace
 		RE::NiAVObject* upper{ nullptr };
 		RE::NiAVObject* fore{ nullptr };
 		RE::NiAVObject* hand{ nullptr };
+		hf::Mat3        beforeFore;  // rotation of any extra bones between upper arm and forearm
+		hf::Mat3        beforeHand;  // same, between forearm and hand
 		hf::Arm         arm;
 	};
 
-	std::optional<Bones> FindArm(RE::NiAVObject* root)
+	RE::NiAVObject* FindBelow(RE::NiAVObject* from, const RE::BSFixedString& name)
 	{
-		static const RE::BSFixedString upperName("NPC R UpperArm [RUar]");
+		const auto node = from ? from->AsNode() : nullptr;
+		if (!node)
+			return nullptr;
+		for (const auto& child : node->GetChildren()) {
+			if (!child)
+				continue;
+			if (child->name == name)
+				return child.get();
+			if (const auto found = FindBelow(child.get(), name))
+				return found;
+		}
+		return nullptr;
+	}
+
+	// Transform of node relative to one of its ancestors.
+	hf::Xform RelativeTo(const RE::NiAVObject* ancestor, const RE::NiAVObject* node)
+	{
+		hf::Xform r;
+		for (const RE::NiAVObject* n = node; n && n != ancestor; n = n->parent)
+			r = From(n->local) * r;
+		return r;
+	}
+
+	// Writes every bone name with its depth, so an unusual skeleton can be understood from the log.
+	void DumpBones(const RE::NiAVObject* from, int depth, int& budget)
+	{
+		if (!from || budget <= 0)
+			return;
+		--budget;
+		log::info("  {}{}", std::string(static_cast<std::size_t>(depth), '-'), from->name.c_str());
+		if (const auto node = const_cast<RE::NiAVObject*>(from)->AsNode())
+			for (const auto& child : node->GetChildren())
+				DumpBones(child.get(), depth + 1, budget);
+	}
+
+	// Follows the arm down from an upper arm bone. Extra bones in between are fine.
+	std::optional<Bones> FollowArm(RE::NiAVObject* upper, const char** missing)
+	{
 		static const RE::BSFixedString foreName("NPC R Forearm [RLar]");
 		static const RE::BSFixedString handName("NPC R Hand [RHnd]");
 		static const RE::BSFixedString indexName("NPC R Finger10 [RF10]");
 		static const RE::BSFixedString middleName("NPC R Finger20 [RF20]");
 		static const RE::BSFixedString pinkyName("NPC R Finger40 [RF40]");
 
-		if (!root)
+		auto fail = [&](const RE::BSFixedString& name) {
+			if (missing)
+				*missing = name.c_str();
 			return std::nullopt;
+		};
 		Bones b;
-		b.upper = root->GetObjectByName(upperName);
-		b.fore = root->GetObjectByName(foreName);
-		b.hand = root->GetObjectByName(handName);
-		const auto* index = root->GetObjectByName(indexName);
-		const auto* middle = root->GetObjectByName(middleName);
-		const auto* pinky = root->GetObjectByName(pinkyName);
-		if (!b.upper || !b.fore || !b.hand || !index || !middle || !pinky)
-			return std::nullopt;  // creature or unusual skeleton
-		if (!b.upper->parent || b.fore->parent != b.upper || b.hand->parent != b.fore ||
-			index->parent != b.hand || middle->parent != b.hand || pinky->parent != b.hand)
-			return std::nullopt;
+		b.upper = upper;
+		if (b.fore = FindBelow(upper, foreName); !b.fore)
+			return fail(foreName);
+		if (b.hand = FindBelow(b.fore, handName); !b.hand)
+			return fail(handName);
+		const auto* index = FindBelow(b.hand, indexName);
+		const auto* middle = FindBelow(b.hand, middleName);
+		const auto* pinky = FindBelow(b.hand, pinkyName);
+		if (!index)
+			return fail(indexName);
+		if (!middle)
+			return fail(middleName);
+		if (!pinky)
+			return fail(pinkyName);
 
-		b.arm.parent = WorldOf(b.upper->parent);
-		b.arm.upper = From(b.upper->local);
-		b.arm.fore = From(b.fore->local);
-		b.arm.hand = From(b.hand->local);
-		b.arm.index = From(index->local.translate);
-		b.arm.middle = From(middle->local.translate);
-		b.arm.pinky = From(pinky->local.translate);
+		b.beforeFore = RelativeTo(upper, b.fore->parent).rot;
+		b.beforeHand = RelativeTo(b.fore, b.hand->parent).rot;
+		b.arm.parent = upper->parent ? WorldOf(upper->parent) : hf::Xform{};
+		b.arm.upper = From(upper->local);
+		b.arm.fore = RelativeTo(upper, b.fore);
+		b.arm.hand = RelativeTo(b.fore, b.hand);
+		b.arm.index = RelativeTo(b.hand, index).pos;
+		b.arm.middle = RelativeTo(b.hand, middle).pos;
+		b.arm.pinky = RelativeTo(b.hand, pinky).pos;
 		b.arm.rightHand = true;
 		return b;
+	}
+
+	// Armour can carry loose copies of these bones, so keep looking until a complete arm turns up.
+	std::optional<Bones> FindArmBelow(RE::NiAVObject* from, const char** missing)
+	{
+		static const RE::BSFixedString upperName("NPC R UpperArm [RUar]");
+		if (!from)
+			return std::nullopt;
+		if (from->name == upperName)
+			if (auto arm = FollowArm(from, missing))
+				return arm;
+		if (const auto node = from->AsNode())
+			for (const auto& child : node->GetChildren())
+				if (auto arm = FindArmBelow(child.get(), missing))
+					return arm;
+		return std::nullopt;
+	}
+
+	std::optional<Bones> FindArm(RE::NiAVObject* root, const char** missing = nullptr)
+	{
+		if (missing)
+			*missing = root ? "NPC R UpperArm [RUar]" : "the whole skeleton";
+		return FindArmBelow(root, missing);
 	}
 
 	hf::Body MeasureBody(RE::Actor* actor, const hf::Arm& arm)
@@ -129,8 +199,10 @@ namespace
 	}
 
 	// Measures the arm for the state machine, then bends it if a high five is under way.
-	void PoseActor(RE::Actor* actor, bool isPlayer)
+	// again = second pass of the frame, which only acts if something undid the first.
+	void PoseActor(RE::Actor* actor, bool isPlayer, bool again)
 	{
+		static RE::NiMatrix3 written[2][3];
 		++(isPlayer ? g_playerPoses : g_followerPoses);
 		auto bones = FindArm(actor->Get3D(false));
 		if (!bones) {
@@ -150,10 +222,17 @@ namespace
 		if (pose.weight <= 0.0f)
 			return;
 
+		auto& mine = written[isPlayer ? 0 : 1];
+		if (again && bones->upper->local.rotate == mine[0] && bones->fore->local.rotate == mine[1] && bones->hand->local.rotate == mine[2])
+			return;
+
 		const auto solved = hf::SolveArm(arm, pose.goal, pose.weight);
 		SetRotation(bones->upper, solved.upper);
-		SetRotation(bones->fore, solved.fore);
-		SetRotation(bones->hand, solved.hand);
+		SetRotation(bones->fore, bones->beforeFore.Transpose() * solved.fore);
+		SetRotation(bones->hand, bones->beforeHand.Transpose() * solved.hand);
+		mine[0] = bones->upper->local.rotate;
+		mine[1] = bones->fore->local.rotate;
+		mine[2] = bones->hand->local.rotate;
 
 		RE::NiUpdateData update;
 		update.time = 0.0f;
@@ -339,10 +418,19 @@ namespace
 				g_followerBody.reset();  // wait for a fresh measurement
 			}
 			// Don't depend on the animation hooks to get started.
-			const auto mine = FindArm(player->Get3D(false));
+			const char* missing = nullptr;
+			const auto  mine = FindArm(player->Get3D(false), &missing);
 			const auto theirs = follower ? FindArm(follower->Get3D(false)) : std::nullopt;
-			if (!mine)
-				why = "Your skeleton has no usable right arm";
+			if (!mine) {
+				why = std::format("Your skeleton is missing {}", missing);
+				static bool dumped = false;
+				if (!dumped) {
+					dumped = true;
+					int budget = 400;
+					log::info("Player skeleton, for troubleshooting:");
+					DumpBones(player->Get3D(false), 0, budget);
+				}
+			}
 			{
 				const std::scoped_lock l(g_lock);
 				if (mine && !g_playerBody)
@@ -446,14 +534,14 @@ namespace
 		{
 			Tick(self, dt);
 			update(self, dt);
-			if (g_awake && g_config.applyStage == 1)
-				PoseActor(self, true);
+			if (g_awake && g_config.applyStage >= 1)
+				PoseActor(self, true, g_config.applyStage == 2);
 		}
 		static void UpdateAnimation(RE::PlayerCharacter* self, float dt)
 		{
 			updateAnimation(self, dt);
-			if (g_awake && g_config.applyStage == 0)
-				PoseActor(self, true);
+			if (g_awake && g_config.applyStage != 1)
+				PoseActor(self, true, false);
 		}
 		static inline REL::Relocation<decltype(Update)>          update;
 		static inline REL::Relocation<decltype(UpdateAnimation)> updateAnimation;
@@ -466,14 +554,14 @@ namespace
 		static void Update(RE::Character* self, float dt)
 		{
 			update(self, dt);
-			if (g_config.applyStage == 1 && IsOurs(self))
-				PoseActor(self, false);
+			if (g_config.applyStage >= 1 && IsOurs(self))
+				PoseActor(self, false, g_config.applyStage == 2);
 		}
 		static void UpdateAnimation(RE::Character* self, float dt)
 		{
 			updateAnimation(self, dt);
-			if (g_config.applyStage == 0 && IsOurs(self))
-				PoseActor(self, false);
+			if (g_config.applyStage != 1 && IsOurs(self))
+				PoseActor(self, false, false);
 		}
 		static inline REL::Relocation<decltype(Update)>          update;
 		static inline REL::Relocation<decltype(UpdateAnimation)> updateAnimation;
