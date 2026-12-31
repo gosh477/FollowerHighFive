@@ -14,10 +14,12 @@
 #include "HighFiveConfig.h"
 
 #include <atomic>
+#include <format>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <string>
 
 namespace
 {
@@ -35,6 +37,8 @@ namespace
 	std::atomic<RE::FormID>  g_followerID{ 0 };
 	std::atomic<bool>        g_awake{ false };  // false = hooks do nothing at all
 	std::atomic<bool>        g_forced{ false };
+	std::atomic<int>         g_playerPoses{ 0 };    // how often the animation hooks ran, for the log
+	std::atomic<int>         g_followerPoses{ 0 };
 
 	// ------------------------------------------------------------ conversions
 
@@ -112,18 +116,8 @@ namespace
 		return b;
 	}
 
-	// Measures the arm for the state machine, then bends it if a high five is under way.
-	void PoseActor(RE::Actor* actor, bool isPlayer)
+	hf::Body MeasureBody(RE::Actor* actor, const hf::Arm& arm)
 	{
-		const auto root = actor->Get3D(false);
-		auto       bones = FindArm(root);
-		if (!bones) {
-			const std::scoped_lock l(g_lock);
-			(isPlayer ? g_playerBody : g_followerBody).reset();
-			return;
-		}
-
-		const auto& arm = bones->arm;
 		const float angle = actor->GetAngleZ();
 		hf::Body    body;
 		body.shoulder = (arm.parent * arm.upper).pos;
@@ -131,6 +125,21 @@ namespace
 		body.forward = { std::sin(angle), std::cos(angle), 0.0f };
 		body.reach = hf::ArmReach(arm);
 		body.palm = hf::Length(hf::MeasurePalm(arm).centre) * arm.parent.scale;
+		return body;
+	}
+
+	// Measures the arm for the state machine, then bends it if a high five is under way.
+	void PoseActor(RE::Actor* actor, bool isPlayer)
+	{
+		++(isPlayer ? g_playerPoses : g_followerPoses);
+		auto bones = FindArm(actor->Get3D(false));
+		if (!bones) {
+			const std::scoped_lock l(g_lock);
+			(isPlayer ? g_playerBody : g_followerBody).reset();
+			return;
+		}
+		const auto& arm = bones->arm;
+		const auto  body = MeasureBody(actor, arm);
 
 		hf::HandPose pose;
 		{
@@ -154,38 +163,75 @@ namespace
 
 	// ------------------------------------------------------------ who can high five
 
-	bool IsFree(RE::Actor* actor)
+	// Returns nullptr when the actor can high five, otherwise the reason they can't.
+	const char* Blocker(RE::Actor* actor)
 	{
-		if (!actor || !actor->Is3DLoaded() || actor->IsDead() || actor->IsInCombat())
-			return false;
+		if (!actor || !actor->Is3DLoaded())
+			return "not loaded";
+		if (actor->IsDead())
+			return "dead";
+		if (actor->IsInCombat())
+			return "in combat";
 		const auto state = actor->AsActorState();
-		return !state->IsWeaponDrawn() && !state->IsBleedingOut() && !state->IsSwimming() &&
-		       !state->IsSneaking() && state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal &&
-		       !actor->IsOnMount() && !actor->IsInKillMove() && !actor->IsInRagdollState();
+		if (state->IsWeaponDrawn())
+			return "weapon is drawn";
+		if (state->IsBleedingOut())
+			return "bleeding out";
+		if (state->IsSwimming())
+			return "swimming";
+		if (state->IsSneaking())
+			return "sneaking";
+		if (state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal)
+			return "sitting, sleeping or using furniture";
+		if (actor->IsOnMount())
+			return "riding";
+		if (actor->IsInKillMove())
+			return "in a killmove";
+		if (actor->IsInRagdollState())
+			return "ragdolling";
+		return nullptr;
 	}
 
-	bool IsPlayerFree(RE::PlayerCharacter* player)
+	const char* PlayerBlocker(RE::PlayerCharacter* player)
 	{
+		// Camera mods can swap out the standard third person state, so only rule out first person.
 		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera || camera->IsInFirstPerson())
+			return "in first person";
 		const auto controls = RE::ControlMap::GetSingleton();
-		return camera && camera->IsInThirdPerson() && controls && controls->IsMovementControlsEnabled() && IsFree(player);
+		if (!controls || !controls->IsMovementControlsEnabled())
+			return "movement controls are locked";
+		return Blocker(player);
 	}
 
-	RE::NiPointer<RE::Actor> NearestFollower(RE::PlayerCharacter* player)
+	// Nearest follower who can high five. If there is none, why explains the closest miss.
+	RE::NiPointer<RE::Actor> NearestFollower(RE::PlayerCharacter* player, std::string& why)
 	{
 		RE::NiPointer<RE::Actor> best;
-		const auto               lists = RE::ProcessLists::GetSingleton();
+		why = "No follower found nearby";
+		const auto lists = RE::ProcessLists::GetSingleton();
 		if (!lists)
 			return best;
 		float bestDistance = g_config.play.offerRange;
+		float missDistance = 1e9f;
 		for (const auto& handle : lists->highActorHandles) {
 			const auto actor = handle.get();
-			if (!actor || !actor->IsPlayerTeammate() || !IsFree(actor.get()) || !FindArm(actor->Get3D(false)))
+			if (!actor || !actor->IsPlayerTeammate())
 				continue;
 			const float distance = actor->GetPosition().GetDistance(player->GetPosition());
-			if (distance < bestDistance) {
-				bestDistance = distance;
-				best = actor;
+			const char* blocker = Blocker(actor.get());
+			if (!blocker && !FindArm(actor->Get3D(false)))
+				blocker = "skeleton has no usable right arm";
+			if (!blocker && distance >= g_config.play.offerRange)
+				blocker = "too far away";
+			if (!blocker) {
+				if (distance < bestDistance) {
+					bestDistance = distance;
+					best = actor;
+				}
+			} else if (distance < missDistance) {
+				missDistance = distance;
+				why = std::format("{} can't: {} ({:.0f} units away)", actor->GetName(), blocker, distance);
 			}
 		}
 		return best;
@@ -215,25 +261,103 @@ namespace
 			follower->SetHeading(follower->GetAngleZ() + std::clamp(diff, -4.0f * dt, 4.0f * dt));
 	}
 
+	// How far a hand is from where we put it last frame. Large = another mod or the game moved it.
+	void LogHandError(const char* who, RE::Actor* actor, const hf::PalmGoal& goal)
+	{
+		const auto bones = FindArm(actor->Get3D(false));
+		if (!bones)
+			return;
+		const auto hand = bones->arm.parent * bones->arm.upper * bones->arm.fore * bones->arm.hand;
+		const auto palm = hand * hf::MeasurePalm(bones->arm).centre;
+		log::info("{} palm is {:.1f} units from its target (animation hook calls: player {}, follower {})",
+			who, hf::Length(palm - goal.point), g_playerPoses.load(), g_followerPoses.load());
+	}
+
+	// Some mods swallow key events, so the keyboard is also read directly.
+	void PollTestKey()
+	{
+		static bool wasDown = false;
+		const auto  input = RE::BSInputDeviceManager::GetSingleton();
+		const auto  keyboard = input ? input->GetKeyboard() : nullptr;
+		const auto  ui = RE::UI::GetSingleton();
+		const auto  controls = RE::ControlMap::GetSingleton();
+		if (!g_config.testKey || !keyboard || !ui || !controls)
+			return;
+		const bool down = keyboard->IsPressed(g_config.testKey);
+		if (down && !wasDown && !ui->GameIsPaused() && !ui->IsMenuOpen(RE::Console::MENU_NAME) && controls->GetRuntimeData().textEntryCount == 0)
+			g_forced = true;
+		wasDown = down;
+	}
+
 	void Tick(RE::PlayerCharacter* player, float dt)
 	{
+		static bool        ticked = false;
+		static bool        testing = false;   // this attempt came from the test key
+		static float       waited = 0.0f;
+		static float       offered = 0.0f;
+		static bool        checkPlayer = false;
+		static std::string lastWhy;
 		static std::mt19937 random{ std::random_device{}() };
 		if (dt <= 0.0f)
 			return;
 
+		if (!ticked) {
+			ticked = true;
+			log::info("Running. Test key code is {}", g_config.testKey);
+		}
+		PollTestKey();
+		const bool forced = g_forced.exchange(false);
+
 		hf::Phase phase;
+		hf::PalmGoal playerGoal, followerGoal;
 		{
 			const std::scoped_lock l(g_lock);
 			phase = g_highFive.GetPhase();
+			playerGoal = g_highFive.player.goal;
+			followerGoal = g_highFive.follower.goal;
+		}
+		if (forced) {
+			log::info("Test key pressed");
+			if (phase == hf::Phase::kIdle) {
+				testing = true;
+				waited = 0.0f;
+				lastWhy.clear();
+			}
 		}
 
 		RE::NiPointer<RE::Actor> follower;
 		if (phase == hf::Phase::kWaiting) {
-			follower = NearestFollower(player);
+			std::string why;
+			follower = NearestFollower(player, why);
+			if (const char* mine = PlayerBlocker(player))
+				why = std::format("You can't: {}", mine);
+			else if (follower)
+				why = std::format("Measuring {}", follower->GetName());
 			const RE::FormID id = follower ? follower->GetFormID() : 0;
 			if (g_followerID.exchange(id) != id) {
 				const std::scoped_lock l(g_lock);
 				g_followerBody.reset();  // wait for a fresh measurement
+			}
+			// Don't depend on the animation hooks to get started.
+			const auto mine = FindArm(player->Get3D(false));
+			const auto theirs = follower ? FindArm(follower->Get3D(false)) : std::nullopt;
+			if (!mine)
+				why = "Your skeleton has no usable right arm";
+			{
+				const std::scoped_lock l(g_lock);
+				if (mine && !g_playerBody)
+					g_playerBody = MeasureBody(player, mine->arm);
+				if (theirs && !g_followerBody)
+					g_followerBody = MeasureBody(follower.get(), theirs->arm);
+			}
+			// Say what is in the way, but only when it changes. The distance alone doesn't count.
+			waited += dt;
+			const auto key = why.substr(0, why.find(" ("));
+			if (waited > 0.3f && key != lastWhy) {
+				lastWhy = key;
+				log::info("Waiting: {}", why);
+				if (testing && g_config.messages)
+					RE::SendHUDMessage::ShowHUDMessage(why.c_str());
 			}
 		} else if (phase >= hf::Phase::kOffer) {
 			follower.reset(RE::TESForm::LookupByID<RE::Actor>(g_followerID.load()));
@@ -242,8 +366,8 @@ namespace
 		hf::Input in;
 		in.dt = std::min(dt, 0.1f);
 		in.playerInCombat = player->IsInCombat();
-		in.playerFree = IsPlayerFree(player);
-		in.force = g_forced.exchange(false);
+		in.playerFree = !PlayerBlocker(player);
+		in.force = forced;
 		in.roll = std::uniform_real_distribution<float>(0.0f, 1.0f)(random);
 
 		hf::Event event;
@@ -251,7 +375,7 @@ namespace
 		{
 			const std::scoped_lock l(g_lock);
 			in.playerFree = in.playerFree && g_playerBody;
-			in.followerFree = follower && g_followerBody && IsFree(follower.get());
+			in.followerFree = follower && g_followerBody && !Blocker(follower.get());
 			if (g_playerBody)
 				in.player = *g_playerBody;
 			if (g_followerBody)
@@ -261,17 +385,42 @@ namespace
 			spot = g_highFive.player.goal.point;
 		}
 		g_awake = phase != hf::Phase::kIdle;
-		if (phase == hf::Phase::kIdle)
+		if (phase == hf::Phase::kIdle) {
 			g_followerID = 0;
+			testing = false;
+			waited = 0.0f;
+			lastWhy.clear();
+			const std::scoped_lock l(g_lock);
+			g_playerBody.reset();
+			g_followerBody.reset();
+		}
+
+		// One second into an offer, and one frame after contact, record whether the arms obeyed.
+		if (phase == hf::Phase::kOffer && follower) {
+			const float before = offered;
+			offered += dt;
+			if (before < 1.0f && offered >= 1.0f)
+				LogHandError("Follower", follower.get(), followerGoal);
+		} else {
+			offered = 0.0f;
+		}
+		if (checkPlayer) {
+			checkPlayer = false;
+			LogHandError("Player", player, playerGoal);
+			if (follower)
+				LogHandError("Follower", follower.get(), followerGoal);
+		}
 
 		if (follower && (phase == hf::Phase::kOffer || phase == hf::Phase::kSwing))
 			FacePlayer(follower.get(), player, in.dt);
 
 		switch (event) {
 		case hf::Event::kOffered:
+			g_playerPoses = g_followerPoses = 0;
 			Say("Your follower holds up a hand.");
 			break;
 		case hf::Event::kContact:
+			checkPlayer = true;
 			Say("High five!");
 			if (g_config.cameraShake > 0.0f)
 				RE::ShakeCamera(g_config.cameraShake, { spot.x, spot.y, spot.z }, 0.15f);

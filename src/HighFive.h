@@ -12,7 +12,7 @@ namespace hf
 		float chance{ 0.75f };
 		float cooldownSeconds{ 120.0f };
 		float offerSeconds{ 15.0f };
-		float offerRange{ 600.0f };   // follower only holds a hand up within this distance
+		float offerRange{ 1000.0f };   // follower only holds a hand up within this distance
 		float swingSeconds{ 0.40f };
 		float holdSeconds{ 0.07f };
 		float followSeconds{ 0.40f };
