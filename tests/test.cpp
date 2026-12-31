@@ -73,6 +73,22 @@ void TestIK()
 		const auto half = SolveArm(a, g, 0.5f);
 		Check(Ortho(half.upper) && Ortho(half.fore) && Ortho(half.hand), "half blend is valid");
 	}
+	// Skeletons with extra bones between the joints, handled the way plugin.cpp does it.
+	for (int i = 0; i < 5000; ++i) {
+		Arm         a = MakeArm({ R(-900, 900), R(-900, 900), 100 }, 0, 1, true);
+		const Xform foreNode = a.fore, handNode = a.hand;
+		const Xform extraA{ RandRot(), { R(-2, 2), R(-2, 2), R(-2, 2) }, 1 }, extraB{ RandRot(), { R(-2, 2), R(-2, 2), R(-2, 2) }, 1 };
+		a.fore = extraA * foreNode;
+		a.hand = extraB * handNode;
+		const Vec3     s = (a.parent * a.upper).pos;
+		const PalmGoal g{ s + Normalize(Vec3{ R(-1, 1), R(-1, 1), R(-1, 1) }) * R(18, 28), { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+		const auto     p = SolveArm(a, g, 1.0f);
+		const Xform    u = a.parent * Xform{ p.upper, a.upper.pos, 1 };
+		const Xform    f = u * extraA * Xform{ extraA.rot.Transpose() * p.fore, foreNode.pos, 1 };
+		const Xform    h = f * extraB * Xform{ extraB.rot.Transpose() * p.hand, handNode.pos, 1 };
+		if (p.reached)
+			Check(Length(h * MeasurePalm(a).centre - g.point) < 0.2f, "extra bones in the arm still land the palm");
+	}
 	// Anatomy: right hand raised, fingers up, facing +Y: thumb side must be toward the body (-X).
 	Arm a = MakeArm({ 0, 0, 100 }, 0, 1, false);
 	const Palm palm = MeasurePalm(a);
@@ -169,6 +185,94 @@ void TestSequence()
 	Check(!h.Active(), "new combat cancels it");
 }
 
+void TestFingers()
+{
+	for (int i = 0; i < 5000; ++i) {
+		const Arm  a = MakeArm({ 0, 0, 0 }, 0, 1, true);
+		const Palm palm = MeasurePalm(a);
+		// Curled finger with its bones along local X, to prove no axis is assumed.
+		const Vec3 bone = Normalize(Vec3{ R(-1, 1), R(-1, 1), R(-1, 1) });
+		const Mat3 lie = RotationBetween(bone, Normalize(a.middle));
+		const Vec3 hinge = AnyPerp(bone);
+		Finger     f{ { lie * AxisAngle(hinge, R(0, 1.2f)), a.middle, 1 }, { AxisAngle(hinge, R(0, 1.2f)), bone * 3.0f, 1 }, { AxisAngle(hinge, R(0, 1.2f)), bone * 2.0f, 1 } };
+		f = OpenFinger(f, palm, 0, 1);
+		const Vec3  want = palm.basis * Vec3{ 0, 1, 0 };
+		const Xform m = f.base * f.mid, t = m * f.tip;
+		Check(Dot(Normalize(m.pos - f.base.pos), want) > 0.999f && Dot(Normalize(t.pos - m.pos), want) > 0.999f && Dot(t.rot * bone, want) > 0.999f, "fingers straighten");
+		Check(Ortho(f.base.rot) && Ortho(f.mid.rot) && Ortho(f.tip.rot), "finger rotations stay valid");
+	}
+}
+
+// Player pushes toward the follower from any angle and speed; once guided, only the steering moves them.
+struct Walk { bool took{}, contact{}, missed{}, released{}; float gap{ 99 }, nearest{ 999 }, takeAt{}, past{ -999 }, side{}, seconds{}; };
+Walk Guided(float approach, float runSpeed, float walkSpeed, float turnRate, float fps, float scale, bool wall = false)
+{
+	HighFive h;
+	Walk     r;
+	const float dt = 1 / fps;
+	Vec3  pos{ std::sin(approach) * -400, std::cos(approach) * -400, 0 };
+	float heading = approach, speed = 0;
+	Input in;
+	in.dt = dt; in.playerFree = in.followerFree = true; in.force = true;
+	for (float t = 0; t < 14; t += dt) {
+		const bool steer = h.Steering();
+		Vec3 want{ -pos.x, -pos.y, 0 };
+		in.wish = r.released ? Vec3{} : Normalize(want);
+		Vec3 go = steer ? h.SteerDirection() : in.wish;
+		if (h.GetPhase() < Phase::kOffer || h.follower.weight < 0.95f) go = steer ? go : Vec3{};
+		if (r.released) go = {};
+		const float target = Length(go) < 0.1f ? 0 : steer ? walkSpeed : runSpeed;
+		speed += std::clamp(target - speed, -900 * dt, 900 * dt);
+		if (Length(go) > 0.1f)
+			heading += std::clamp(std::remainder(std::atan2(go.x, go.y) - heading, 6.2831853f), -turnRate * dt, turnRate * dt);
+		const Vec3 fwd{ std::sin(heading), std::cos(heading), 0 };
+		if (!(wall && steer && t > 0 && Length(pos) < 100)) pos = pos + fwd * (speed * dt);
+		r.nearest = std::min(r.nearest, Length(pos));
+		const Vec3 face = Normalize(Vec3{ pos.x, pos.y, 0 });
+		auto rig = [&](Vec3 at, Vec3 f, float s) { return MakeArm(at + Cross(f, { 0, 0, 1 }) * (17 * s) + Vec3{ 0, 0, 105 * s }, -std::atan2(f.x, f.y), s, false); };
+		static Vec3 fface;
+		if (h.GetPhase() <= Phase::kSwing) fface = face;
+		const Arm pa = rig(pos, fwd, 1), fa = rig({}, fface, scale);
+		auto body = [](const Arm& a, Vec3 feet, Vec3 f) { return Body{ (a.parent * a.upper).pos, feet, f, ArmReach(a), Length(MeasurePalm(a).centre) * a.parent.scale }; };
+		in.player = body(pa, pos, fwd);
+		in.follower = body(fa, {}, fface);
+		in.pathClear = h.GetPlan(in).valid;
+		const Event e = h.Update(in);
+		in.force = false;
+		if (h.Steering()) r.seconds += dt;
+		if (!steer && h.Steering()) { r.took = true; r.takeAt = Length(pos); }
+		if (steer && !h.Steering()) { r.released = true; r.past = Dot(pos, Vec3{ std::sin(approach), std::cos(approach), 0 }); }
+		if (e == Event::kMissed) r.missed = true;
+		if (e == Event::kContact) {
+			r.contact = true;
+			r.gap = Length(Apply(pa, SolveArm(pa, h.player.goal, h.player.weight)).palm - Apply(fa, SolveArm(fa, h.follower.goal, h.follower.weight)).palm);
+		}
+	}
+	Check(!h.Steering() && !h.Active(), "always ends with control returned");
+	return r;
+}
+
+void TestGuided()
+{
+	std::puts("guided: angle run walk turn | took contact gap  nearest past seconds");
+	for (float ang : { 0.f, 1.f, 2.5f, -2.f })
+		for (float run : { 80.f, 200.f, 370.f, 500.f })
+			for (float walk : { 60.f, 80.f, 130.f })
+				for (float turn : { 4.f, 8.f, 20.f })
+					for (float fps : { 30.f, 60.f, 144.f })
+						for (float sc : { 0.92f, 1.f, 1.08f }) {
+							const Walk w = Guided(ang, run, walk, turn, fps, sc);
+							if (ang == 1.f && fps == 60 && sc == 1.f && walk == 80)
+								std::printf("  %4.1f %4.0f %4.0f %4.0f | %d %d  %.2f  %4.0f %4.0f  %.1f\n", ang, run, walk, turn, w.took, w.contact, w.gap, w.nearest, w.past, w.seconds);
+							Check(w.took && w.contact && !w.missed, "guided walk connects");
+							Check(w.gap < 0.5f, "guided palms meet");
+							Check(w.nearest > 33.0f, "doesn't walk into the follower");
+							Check(w.past > 55.0f && w.past < 90.0f, "lets go just past the follower");
+						}
+	const Walk stuck = Guided(0, 200, 80, 8, 60, 1, true);
+	Check(stuck.took && stuck.seconds < 2.0f, "gives control back if something blocks the way");
+}
+
 void TestConfig()
 {
 	Config             c;
@@ -181,6 +285,8 @@ int main()
 {
 	TestIK();
 	TestSequence();
+	TestFingers();
+	TestGuided();
 	TestConfig();
 	std::printf("%d checks, %d failed\n", checks, fails);
 	return fails != 0;

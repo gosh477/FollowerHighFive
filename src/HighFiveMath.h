@@ -213,6 +213,27 @@ namespace hf
 		return Length(f.pos - u.pos) + Length(h.pos - f.pos);
 	}
 
+	// ---------------------------------------------------------------- open hand
+
+	struct Finger
+	{
+		Xform base, mid, tip;  // local transforms; base is relative to the hand
+	};
+
+	// Straightens a finger so the palm is flat. side fans the fingers apart a little.
+	inline Finger OpenFinger(Finger f, const Palm& palm, float side, float weight)
+	{
+		const Vec3 across{ palm.basis.m[0][0], palm.basis.m[1][0], palm.basis.m[2][0] };
+		const Vec3 along{ palm.basis.m[0][1], palm.basis.m[1][1], palm.basis.m[2][1] };
+		auto       aim = [weight](Mat3& rot, const Vec3& bone, const Vec3& to) {
+			rot = Slerp(rot, RotationBetween(Normalize(rot * bone), Normalize(to)) * rot, weight);
+		};
+		aim(f.base.rot, f.mid.pos, along + across * side);
+		aim(f.mid.rot, f.tip.pos, f.mid.pos);
+		aim(f.tip.rot, f.tip.pos, f.tip.pos);
+		return f;
+	}
+
 	// World-space hand rotation and wrist position for a goal.
 	inline void SolveWrist(const Arm& arm, const PalmGoal& goal, Mat3& handRot, Vec3& wrist)
 	{

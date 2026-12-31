@@ -1,12 +1,10 @@
-# Follower High Five 0.1.0
+# Follower High Five 0.2.0
 
 DD2-style high fives for Skyrim SE/AE (made for 1.6.1170). Third person only.
 After a fight a follower raises a hand. Run past or walk up and your arm swings to meet it.
-Leg and body animation are left alone, so you keep moving.
+As you get close the game walks you past them, then hands control back.
 
-**Status: untested in game.** The arm solver and timing pass their tests, and the plugin
-type-checks against CommonLibSSE-NG v22.8.0, but this code has never been compiled into
-a DLL or run in Skyrim yet. Use a throwaway save.
+**Status: test build.** The high five works in 1.6.1170. The guided walk, clap, voice lines and open hand are new and not yet tried in game.
 
 ## Needed to play
 - SKSE64 for 1.6.1170
@@ -22,7 +20,7 @@ No ESP, Pandora or Open Animation Replacer in this version.
 **On GitHub, with nothing installed:** put this folder in a repository (include the hidden
 `.github` folder), open the Actions tab, and download the finished `FollowerHighFive` artifact.
 
-Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHighFive.dll` + `.ini`.
+Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHighFive.dll`, `.ini` and a `FollowerHighFive` folder of clap sounds.
 
 ## First test
 1. Use third person, sheathe your weapon, and stand near a humanoid follower.
@@ -31,8 +29,9 @@ Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHi
 
 | What you see | What it means |
 |---|---|
-| No message | Check `FollowerHighFive.log` in `Documents/My Games/Skyrim Special Edition/SKSE` |
-| Messages but no arm movement | Set `iApplyStage = 1` in the ini and restart |
+| No message | The key never arrived. Check `FollowerHighFive.log` in `Documents/My Games/Skyrim Special Edition/SKSE` |
+| "... can't: ..." | It names what is in the way |
+| Messages but no arm movement | Another mod is overriding them. Send the log |
 | Arm bends oddly | Take a screenshot; the elbow direction or palm maths needs adjusting |
 | Palms miss | Note your race, theirs, and whether you use a custom skeleton |
 
@@ -40,6 +39,8 @@ Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHi
 - `src/HighFiveMath.h`: arm IK
 - `src/HighFive.h`: when to offer, swing and release
 - `src/plugin.cpp`: hooks into Skyrim
+- `src/ClapSound.cpp`: plays the clap
+- `tools/make_clap.py`: generates the clap sounds
 - `tests/test.cpp`: runs without the game: `g++ -std=c++20 tests/test.cpp`
 
 CommonLibSSE-NG is GPL-3.0 with exceptions. Read its `EXCEPTIONS.md` before you publish.

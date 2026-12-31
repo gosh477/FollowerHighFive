@@ -1,7 +1,7 @@
 set_xmakever("3.0.0")
 
 set_project("FollowerHighFive")
-set_version("0.1.2")
+set_version("0.2.0")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_arch("x64")
@@ -16,7 +16,8 @@ target("FollowerHighFive")
         author = "FollowerHighFive",
         description = "Post-fight high fives with followers"
     })
-    add_files("src/plugin.cpp")
+    add_files("src/plugin.cpp", "src/ClapSound.cpp")
+    add_syslinks("winmm")
     add_headerfiles("src/*.h")
     add_defines("NOMINMAX")
 target_end()

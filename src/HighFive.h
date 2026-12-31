@@ -17,7 +17,15 @@ namespace hf
 		float holdSeconds{ 0.07f };
 		float followSeconds{ 0.40f };
 		float palmHeight{ 14.0f };    // contact height above the shoulders
+
+		// Guided walk: the game steers the player past the follower, like DD2.
+		bool  takeover{ true };
+		float leadFeet{ 3.0f };       // takes over this far before the hands meet
+		float exitFeet{ 3.0f };       // lets go this far past the follower
+		float laneOffset{ 50.0f };    // sideways gap between the two bodies when passing
 	};
+
+	constexpr float kFoot = 21.33f;  // game units
 
 	enum class Phase
 	{
@@ -55,6 +63,8 @@ namespace hf
 		bool  followerFree{ false };  // a follower exists and is able to
 		bool  force{ false };         // test key
 		float roll{ 0 };              // random 0..1
+		bool  pathClear{ false };     // the walk in GetPlan() has ground under it and nothing in the way
+		Vec3  wish;                   // world direction the player is pushing, zero if none
 		Body  player, follower;
 	};
 
@@ -62,6 +72,12 @@ namespace hf
 	{
 		float    weight{ 0 };  // 0 = pure animation, 1 = pure IK
 		PalmGoal goal;
+	};
+
+	struct Plan
+	{
+		bool valid{ false };
+		Vec3 start, beside, exit;  // feet positions
 	};
 
 	class HighFive
@@ -75,8 +91,27 @@ namespace hf
 		// True while the current follower must not be swapped for another one.
 		bool  LockedOn() const { return Active(); }
 
+		bool Steering() const { return steering; }
+		Vec3 SteerDirection() const { return steerDir; }
+
+		// The walk that would be used if the takeover began right now.
+		Plan GetPlan(const Input& in) const
+		{
+			Plan p;
+			const Vec3 dir = Flat(in.follower.feet - in.player.feet);
+			if (phase != Phase::kOffer || Length(dir) < 1.0f)
+				return p;
+			const Vec3 d = Normalize(dir);
+			p.valid = true;
+			p.start = in.player.feet;
+			p.beside = in.follower.feet - Cross(d, { 0, 0, 1 }) * cfg.laneOffset;
+			p.exit = p.beside + d * (cfg.exitFeet * kFoot + 25.0f);
+			return p;
+		}
+
 		void Reset()
 		{
+			steering = false;
 			phase = Phase::kIdle;
 			timer = fight = calm = 0;
 			player.weight = follower.weight = 0;
@@ -92,6 +127,7 @@ namespace hf
 				Reset();
 				return Event::kNone;
 			}
+			UpdateSteering(in);
 			if (Active() && phase != Phase::kFollow && (in.playerInCombat || !in.playerFree || !in.followerFree)) {
 				Release();
 				return Event::kNone;
@@ -145,6 +181,50 @@ namespace hf
 		Vec3  contact, offerPoint, windup;
 		Vec3  playerOffset, followerOffset;  // hand relative to own shoulder when released
 
+		bool  steering{ false };
+		Vec3  steerDir{ 0, 1, 0 }, laneDir{ 0, 1, 0 };
+		float steerTime{ 0 }, bestAlong{ 0 }, stuckTime{ 0 };
+
+		static Vec3 Flat(Vec3 v)
+		{
+			v.z = 0;
+			return v;
+		}
+
+		// How far the player still has to walk to be level with the follower.
+		static float Ahead(const Input& in, const Vec3& dir) { return Dot(Flat(in.follower.feet - in.player.feet), dir); }
+
+		void StartSteering(const Input& in)
+		{
+			steering = true;
+			steerTime = stuckTime = 0;
+			laneDir = Normalize(Flat(in.follower.feet - in.player.feet), toFollower);
+			bestAlong = -Ahead(in, laneDir);
+			UpdateSteering(in);
+		}
+
+		void UpdateSteering(const Input& in)
+		{
+			if (!steering)
+				return;
+			steerTime += in.dt;
+			const float along = -Ahead(in, laneDir);
+			if (along > bestAlong + 2.0f) {
+				bestAlong = along;
+				stuckTime = 0;
+			} else {
+				stuckTime += in.dt;
+			}
+			// Always give control back: done, interrupted, blocked, being carried the wrong way, or simply too slow.
+			if (along > cfg.exitFeet * kFoot || !in.playerFree || !in.followerFree || in.playerInCombat || stuckTime > 0.8f || along < bestAlong - 15.0f || steerTime > 5.0f) {
+				steering = false;
+				return;
+			}
+			// Aim at a spot on the passing lane a little way ahead.
+			const Vec3 lane = in.follower.feet - Cross(laneDir, { 0, 0, 1 }) * cfg.laneOffset;
+			steerDir = Normalize(Flat(lane + laneDir * (along + 45.0f) - in.player.feet), laneDir);
+		}
+
 		void Enter(Phase p)
 		{
 			phase = p;
@@ -167,6 +247,9 @@ namespace hf
 			fighting = false;
 			return fight >= cfg.minFightSeconds;
 		}
+
+		// Fraction of full stretch to meet at, so elbows stay bent.
+		static constexpr float kComfort = 0.8f;
 
 		static float Distance(const Input& in)
 		{
@@ -251,11 +334,22 @@ namespace hf
 				closing += ((prevGap - gap) / in.dt - closing) * std::min(1.0f, in.dt * 12.0f);
 			prevGap = gap;
 
+			// Take over the walk once the player is close and clearly heading for the hand.
+			const float ahead = Length(Flat(in.follower.feet - in.player.feet));
+			const bool  heading = Dot(Normalize(Flat(in.wish), Vec3{}), Normalize(Flat(in.follower.feet - in.player.feet))) > 0.5f;
+			const bool  canGuide = cfg.takeover && in.pathClear && heading && !leaving && ahead > 45.0f;
+			if (canGuide && !steering && follower.weight > 0.6f && ahead < TouchGap(in) * kComfort + cfg.leadFeet * kFoot)
+				StartSteering(in);
+			if (canGuide && !steering)
+				return Event::kNone;  // let the walk line things up before swinging
+
 			// Start early in proportion to speed, so the palms meet as the player arrives.
-			const float lead = std::max(0.0f, closing) * cfg.swingSeconds;
+			// A guided player is slowing to a walk, so don't trust the speed they came in at.
+			const float speed = steering ? std::min(closing, 130.0f) : closing;
+			const float lead = std::max(0.0f, speed) * cfg.swingSeconds;
 			const bool  facing = Dot(in.player.forward, toFollower) > 0.35f;
 			const bool  level = std::fabs(in.player.feet.z - in.follower.feet.z) < 40.0f;
-			if (!leaving && follower.weight > 0.6f && facing && level && gap < TouchGap(in) * 0.95f + lead) {
+			if (!leaving && follower.weight > 0.6f && facing && level && gap < TouchGap(in) * kComfort + lead) {
 				touched = false;
 				Enter(Phase::kSwing);
 			}
@@ -285,7 +379,7 @@ namespace hf
 				Enter(Phase::kContact);
 				return Event::kContact;
 			}
-			if (timer > cfg.swingSeconds + 0.35f) {
+			if (timer > cfg.swingSeconds + (steering ? 1.2f : 0.35f)) {
 				Release();
 				cooldown = cfg.cooldownSeconds * 0.25f;
 				return Event::kMissed;
@@ -317,7 +411,7 @@ namespace hf
 			SetGoals(in.player.shoulder + playerOffset + fall + push, in.follower.shoulder + followerOffset + fall - push);
 			player.weight = startPlayer * (1.0f - Smooth(t));
 			follower.weight = startFollower * (1.0f - Smooth(t));
-			if (t >= 1.0f)
+			if (t >= 1.0f && !steering)
 				Enter(Phase::kIdle);
 		}
 	};

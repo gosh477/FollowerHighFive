@@ -4,22 +4,26 @@
 //   PlayerCharacter::Update  -> runs the state machine and picks where the palms go
 //   UpdateAnimation          -> after the game poses an actor, bends the arm on top
 //
-// Legs, body and movement are never touched, so nobody stops or slides.
+// Near the follower the player's movement input is replaced for a moment (the guided walk),
+// so they line up and pass at a walk. The legs still use the normal walking animation.
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
 // windows.h arrives through DirectXTK and turns PlaySound into PlaySoundA.
 #undef PlaySound
 
+#include "ClapSound.h"
 #include "HighFiveConfig.h"
 
 #include <atomic>
 #include <format>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -37,6 +41,9 @@ namespace
 	std::atomic<RE::FormID>  g_followerID{ 0 };
 	std::atomic<bool>        g_awake{ false };  // false = hooks do nothing at all
 	std::atomic<bool>        g_forced{ false };
+	std::atomic<bool>        g_steering{ false };  // the guided walk has the controls
+	hf::Vec3                 g_steerDir;           // main thread only
+	bool                     g_wasRunning{ true };
 	std::atomic<int>         g_playerPoses{ 0 };    // how often the animation hooks ran, for the log
 	std::atomic<int>         g_followerPoses{ 0 };
 
@@ -186,6 +193,30 @@ namespace
 		return FindArmBelow(root, missing);
 	}
 
+	void OpenHand(const Bones& bones, float weight)
+	{
+		static const RE::BSFixedString names[4][3] = {
+			{ "NPC R Finger10 [RF10]", "NPC R Finger11 [RF11]", "NPC R Finger12 [RF12]" },
+			{ "NPC R Finger20 [RF20]", "NPC R Finger21 [RF21]", "NPC R Finger22 [RF22]" },
+			{ "NPC R Finger30 [RF30]", "NPC R Finger31 [RF31]", "NPC R Finger32 [RF32]" },
+			{ "NPC R Finger40 [RF40]", "NPC R Finger41 [RF41]", "NPC R Finger42 [RF42]" },
+		};
+		constexpr float fan[4] = { 0.10f, 0.02f, -0.06f, -0.16f };
+		const auto      palm = hf::MeasurePalm(bones.arm);
+		for (int i = 0; i < 4; ++i) {
+			const auto base = FindBelow(bones.hand, names[i][0]);
+			const auto mid = FindBelow(base, names[i][1]);
+			const auto tip = FindBelow(mid, names[i][2]);
+			// Only the usual layout. Anything else keeps its animated fingers.
+			if (!tip || base->parent != bones.hand || mid->parent != base || tip->parent != mid)
+				continue;
+			const auto open = hf::OpenFinger({ From(base->local), From(mid->local), From(tip->local) }, palm, fan[i], weight * 0.92f);
+			SetRotation(base, open.base.rot);
+			SetRotation(mid, open.mid.rot);
+			SetRotation(tip, open.tip.rot);
+		}
+	}
+
 	hf::Body MeasureBody(RE::Actor* actor, const hf::Arm& arm)
 	{
 		const float angle = actor->GetAngleZ();
@@ -233,6 +264,9 @@ namespace
 		mine[0] = bones->upper->local.rotate;
 		mine[1] = bones->fore->local.rotate;
 		mine[2] = bones->hand->local.rotate;
+
+		if (g_config.openHand)
+			OpenHand(*bones, pose.weight);
 
 		RE::NiUpdateData update;
 		update.time = 0.0f;
@@ -348,8 +382,9 @@ namespace
 			return;
 		const auto hand = bones->arm.parent * bones->arm.upper * bones->arm.fore * bones->arm.hand;
 		const auto palm = hand * hf::MeasurePalm(bones->arm).centre;
-		log::info("{} palm is {:.1f} units from its target (animation hook calls: player {}, follower {})",
-			who, hf::Length(palm - goal.point), g_playerPoses.load(), g_followerPoses.load());
+		const auto drawn = From(bones->hand->previousWorld) * hf::MeasurePalm(bones->arm).centre;
+		log::info("{} palm is {:.1f} units from its target, {:.1f} when last drawn (hook calls: player {}, follower {})",
+			who, hf::Length(palm - goal.point), hf::Length(drawn - goal.point), g_playerPoses.load(), g_followerPoses.load());
 	}
 
 	// Some mods swallow key events, so the keyboard is also read directly.
@@ -368,6 +403,137 @@ namespace
 		wasDown = down;
 	}
 
+	// ------------------------------------------------------------ guided walk
+
+	// Horizontal camera forward, which is what movement input is relative to.
+	std::optional<hf::Vec3> CameraForward()
+	{
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera || !camera->cameraRoot)
+			return std::nullopt;
+		auto forward = From(camera->cameraRoot->world.rotate.GetVectorY());
+		forward.z = 0;
+		if (hf::Length(forward) < 0.05f)
+			return std::nullopt;
+		return hf::Normalize(forward);
+	}
+
+	// Which way the player is pushing, in world space.
+	hf::Vec3 MoveWish()
+	{
+		const auto controls = RE::PlayerControls::GetSingleton();
+		const auto forward = CameraForward();
+		if (!controls || !forward)
+			return {};
+		const auto& move = controls->data.moveInputVec;
+		return *forward * move.y + hf::Cross(*forward, { 0, 0, 1 }) * move.x;
+	}
+
+	// Replaces the player's movement input with ours. Looking around still works.
+	void ApplySteering()
+	{
+		const auto controls = RE::PlayerControls::GetSingleton();
+		const auto forward = CameraForward();
+		if (!controls || !forward)
+			return;
+		controls->data.moveInputVec.x = hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 }));
+		controls->data.moveInputVec.y = hf::Dot(g_steerDir, *forward);
+		controls->data.running = false;
+	}
+
+	void ReleaseControls()
+	{
+		if (!g_steering.exchange(false))
+			return;
+		if (const auto controls = RE::PlayerControls::GetSingleton()) {
+			controls->data.running = g_wasRunning;
+			controls->data.moveInputVec = {};
+		}
+	}
+
+	bool RayHits(RE::TES* tes, const RE::CFilter& filter, const hf::Vec3& from, const hf::Vec3& to)
+	{
+		const float     scale = RE::bhkWorld::GetWorldScale();
+		RE::bhkPickData pick;
+		pick.rayInput.from = RE::hkVector4(from.x * scale, from.y * scale, from.z * scale, 0.0f);
+		pick.rayInput.to = RE::hkVector4(to.x * scale, to.y * scale, to.z * scale, 0.0f);
+		pick.rayInput.filterInfo = filter;
+		tes->Pick(pick);
+		return pick.rayOutput.HasHit();
+	}
+
+	// Never walk anyone off a cliff or into a wall: every step needs ground, and the way must be open.
+	bool IsClear(RE::PlayerCharacter* player, const hf::Plan& plan)
+	{
+		const auto tes = RE::TES::GetSingleton();
+		if (!plan.valid || !tes)
+			return false;
+		RE::CFilter filter;
+		player->GetCollisionFilterInfo(filter);
+		filter.SetCollisionLayer(RE::COL_LAYER::kCharController);
+
+		const hf::Vec3 stops[] = { plan.start, plan.beside, plan.exit };
+		for (int leg = 0; leg < 2; ++leg) {
+			auto       a = stops[leg];
+			auto       b = stops[leg + 1];
+			const auto steps = std::clamp(static_cast<int>(hf::Length(b - a) / 30.0f), 1, 12);
+			for (int i = 1; i <= steps; ++i) {
+				const auto p = hf::Lerp(a, b, static_cast<float>(i) / static_cast<float>(steps));
+				if (!RayHits(tes, filter, p + hf::Vec3{ 0, 0, 50 }, p - hf::Vec3{ 0, 0, 60 }))
+					return false;
+			}
+			a.z += 60;
+			b.z += 60;
+			if (RayHits(tes, filter, a, b))
+				return false;
+		}
+		return true;
+	}
+
+	// ------------------------------------------------------------ voice
+
+	// Has the follower say one of the game's own lines of this kind, if their voice has one that fits.
+	bool Speak(RE::Actor* follower, RE::PlayerCharacter* player, RE::DIALOGUE_DATA::Subtype kind)
+	{
+		static std::map<RE::DIALOGUE_DATA::Subtype, std::vector<RE::TESTopic*>> topics;
+		if (!g_config.voice)
+			return false;
+		auto& list = topics[kind];
+		if (list.empty()) {
+			if (const auto data = RE::TESDataHandler::GetSingleton())
+				for (const auto topic : data->GetFormArray<RE::TESTopic>())
+					if (topic && topic->data.subtype.get() == kind && topic->numTopicInfos > 0 && topic->topicInfos)
+						list.push_back(topic);
+			std::ranges::sort(list, [](const auto* a, const auto* b) { return a->GetPriority() > b->GetPriority(); });
+		}
+		RE::TESTopic* pick = nullptr;
+		for (const auto topic : list) {
+			if (topic->ownerQuest && !topic->ownerQuest->IsRunning())
+				continue;
+			for (std::uint32_t i = 0; i < topic->numTopicInfos && !pick; ++i) {
+				const auto line = topic->topicInfos[i];
+				// Unconditioned lines have no voice check, so there may be no audio for this follower.
+				if (line && line->objConditions.head && line->objConditions.IsTrue(follower, player))
+					pick = topic;
+			}
+			if (pick)
+				break;
+		}
+		if (!pick) {
+			log::info("No fitting voice line among {} topics", list.size());
+			return false;
+		}
+		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		const auto policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
+		if (!policy)
+			return false;
+		const auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(follower->GetFormType()), follower);
+		const auto args = RE::MakeFunctionArguments(static_cast<RE::TESTopic*>(pick), static_cast<RE::Actor*>(nullptr), false);
+		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
+		log::info("Voice line from topic {:08X}", pick->GetFormID());
+		return vm->DispatchMethodCall(handle, "ObjectReference", "Say", args, callback);
+	}
+
 	void Tick(RE::PlayerCharacter* player, float dt)
 	{
 		static bool        ticked = false;
@@ -375,6 +541,7 @@ namespace
 		static float       waited = 0.0f;
 		static float       offered = 0.0f;
 		static bool        checkPlayer = false;
+		static bool        afterFight = false;
 		static std::string lastWhy;
 		static std::mt19937 random{ std::random_device{}() };
 		if (dt <= 0.0f)
@@ -406,6 +573,7 @@ namespace
 
 		RE::NiPointer<RE::Actor> follower;
 		if (phase == hf::Phase::kWaiting) {
+			afterFight = !testing;
 			std::string why;
 			follower = NearestFollower(player, why);
 			if (const char* mine = PlayerBlocker(player))
@@ -456,10 +624,37 @@ namespace
 		in.playerInCombat = player->IsInCombat();
 		in.playerFree = !PlayerBlocker(player);
 		in.force = forced;
+		in.wish = g_steering ? g_steerDir : MoveWish();
 		in.roll = std::uniform_real_distribution<float>(0.0f, 1.0f)(random);
+
+		// The ray casts are the only costly part, so only do them up close and ten times a second.
+		static bool  clear = false;
+		static float recheck = 0.0f;
+		recheck -= dt;
+		if (phase == hf::Phase::kOffer && g_config.play.takeover && !g_steering) {
+			if (recheck <= 0.0f) {
+				recheck = 0.1f;
+				hf::Plan plan;
+				{
+					const std::scoped_lock l(g_lock);
+					if (g_playerBody && g_followerBody) {
+						in.player = *g_playerBody;
+						in.follower = *g_followerBody;
+						plan = g_highFive.GetPlan(in);
+					}
+				}
+				const bool close = plan.valid && hf::Length(plan.beside - plan.start) < 350.0f;
+				clear = close && IsClear(player, plan);
+			}
+		} else {
+			clear = false;
+			recheck = 0.0f;
+		}
+		in.pathClear = clear;
 
 		hf::Event event;
 		hf::Vec3  spot;
+		bool      steer = false;
 		{
 			const std::scoped_lock l(g_lock);
 			in.playerFree = in.playerFree && g_playerBody;
@@ -471,11 +666,37 @@ namespace
 			event = g_highFive.Update(in);
 			phase = g_highFive.GetPhase();
 			spot = g_highFive.player.goal.point;
+			steer = g_highFive.Steering();
+			g_steerDir = g_highFive.SteerDirection();
+		}
+
+		static float    steerSeconds = 0.0f;
+		static hf::Vec3 steerFrom;
+		if (steer && !g_steering) {
+			if (const auto controls = RE::PlayerControls::GetSingleton())
+				g_wasRunning = controls->data.running;
+			player->GetPlayerFlags().isSprinting = false;
+			steerSeconds = 0.0f;
+			steerFrom = From(player->GetPosition());
+			const auto camera = RE::PlayerCamera::GetSingleton();
+			const auto forward = CameraForward().value_or(hf::Vec3{});
+			const float yaw = camera ? camera->GetRuntimeData2().yaw : 0.0f;
+			log::info("Guided walk started. Camera faces ({:.2f}, {:.2f}), its yaw says ({:.2f}, {:.2f}), walking toward ({:.2f}, {:.2f})",
+				forward.x, forward.y, std::sin(yaw), std::cos(yaw), g_steerDir.x, g_steerDir.y);
+			g_steering = true;
+		} else if (!steer && g_steering) {
+			ReleaseControls();
+			log::info("Guided walk ended after {:.1f}s and {:.0f} units", steerSeconds, hf::Length(From(player->GetPosition()) - steerFrom));
+		}
+		if (steer) {
+			steerSeconds += dt;
+			ApplySteering();
 		}
 		g_awake = phase != hf::Phase::kIdle;
 		if (phase == hf::Phase::kIdle) {
 			g_followerID = 0;
 			testing = false;
+			afterFight = false;
 			waited = 0.0f;
 			lastWhy.clear();
 			const std::scoped_lock l(g_lock);
@@ -506,6 +727,8 @@ namespace
 		case hf::Event::kOffered:
 			g_playerPoses = g_followerPoses = 0;
 			Say("Your follower holds up a hand.");
+			if (follower && !(afterFight && Speak(follower.get(), player, RE::DIALOGUE_DATA::Subtype::kCombatToNormal)))
+				Speak(follower.get(), player, RE::DIALOGUE_DATA::Subtype::kHello);
 			break;
 		case hf::Event::kContact:
 			checkPlayer = true;
@@ -514,6 +737,10 @@ namespace
 				RE::ShakeCamera(g_config.cameraShake, { spot.x, spot.y, spot.z }, 0.15f);
 			if (!g_config.sound.empty())
 				RE::PlaySound(g_config.sound.c_str());
+			else
+				clap::Play(static_cast<unsigned>(random()));
+			if (follower)
+				Speak(follower.get(), player, RE::DIALOGUE_DATA::Subtype::kAgree);
 			break;
 		case hf::Event::kMissed:
 			Say("Missed!");
@@ -588,6 +815,9 @@ namespace
 	public:
 		RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* events, RE::BSTEventSource<RE::InputEvent*>*) override
 		{
+			// Runs every frame, after the game has read the movement keys.
+			if (g_steering)
+				ApplySteering();
 			const auto ui = RE::UI::GetSingleton();
 			if (!events || !g_config.testKey || !ui || ui->GameIsPaused() || ui->IsMenuOpen(RE::Console::MENU_NAME))
 				return RE::BSEventNotifyControl::kContinue;
@@ -608,6 +838,8 @@ namespace
 		else
 			log::warn("FollowerHighFive.ini not found, using defaults");
 		g_highFive.cfg = g_config.play;
+		const int claps = clap::Load("Data/SKSE/Plugins/FollowerHighFive", g_config.clapVolume);
+		log::info("{} clap sounds loaded", claps);
 	}
 
 	void OnMessage(SKSE::MessagingInterface::Message* message)
@@ -629,6 +861,7 @@ namespace
 				g_followerBody.reset();
 				g_followerID = 0;
 				g_awake = false;
+				ReleaseControls();
 				break;
 			}
 		default:

@@ -17,6 +17,9 @@ namespace hf
 		bool          turnFollower{ true };
 		bool          messages{ true };
 		float         cameraShake{ 0.15f };
+		float         clapVolume{ 0.8f };
+		bool          openHand{ true };
+		bool          voice{ true };
 		std::string   sound;
 	};
 
@@ -58,6 +61,13 @@ namespace hf
 			number("fHoldSeconds", c.play.holdSeconds, 0, 0.5f);
 			number("fFollowSeconds", c.play.followSeconds, 0.1f, 2);
 			number("fPalmHeight", c.play.palmHeight, -10, 30);
+			flag("bTakeover", c.play.takeover);
+			number("fLeadFeet", c.play.leadFeet, 0.5f, 10);
+			number("fExitFeet", c.play.exitFeet, 0, 10);
+			number("fLaneOffset", c.play.laneOffset, 35, 80);
+			number("fClapVolume", c.clapVolume, 0, 1);
+			flag("bOpenHand", c.openHand);
+			flag("bVoice", c.voice);
 			number("fCameraShake", c.cameraShake, 0, 2);
 			float key_ = static_cast<float>(c.testKey), stage = static_cast<float>(c.applyStage);
 			number("iTestKey", key_, 0, 255);
