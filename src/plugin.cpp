@@ -8,7 +8,10 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
-#include "Config.h"
+// windows.h arrives through DirectXTK and turns PlaySound into PlaySoundA.
+#undef PlaySound
+
+#include "HighFiveConfig.h"
 
 #include <atomic>
 #include <fstream>
