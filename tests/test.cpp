@@ -1,5 +1,5 @@
 // Runs without the game: g++ -std=c++20 -I../src test.cpp && ./a.out
-#include "Config.h"
+#include "../src/HighFiveConfig.h"
 #include <cstdio>
 #include <random>
 #include <sstream>
