@@ -1,7 +1,7 @@
 #pragma once
 // The high five itself: when to offer, when to swing, and where each palm goes.
 // Pure logic with no game types. plugin.cpp feeds it and applies the result.
-#include "Math.h"
+#include "HighFiveMath.h"
 
 namespace hf
 {
