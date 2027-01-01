@@ -1,7 +1,7 @@
 set_xmakever("3.0.0")
 
 set_project("FollowerHighFive")
-set_version("0.3.3")
+set_version("0.3.4")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_arch("x64")

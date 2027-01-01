@@ -349,6 +349,15 @@ namespace
 		return body;
 	}
 
+	// What the last pose did to the player's arm. Only used to explain a hand that ended up in the wrong place.
+	struct ArmReport
+	{
+		float         weight{ 0 }, distance{ 0 }, reach{ 0 };
+		bool          reached{ false };
+		RE::NiMatrix3 upper, fore;
+	};
+	ArmReport g_armReport;
+
 	// Measures the arm for the state machine, then poses the actor if a high five is under way.
 	// Safe to run more than once per frame.
 	void PoseActor(RE::Actor* actor, bool isPlayer)
@@ -396,6 +405,11 @@ namespace
 			SetRotation(bones->upper, solved.upper);
 			SetRotation(bones->fore, bones->beforeFore.Transpose() * solved.fore);
 			SetRotation(bones->hand, bones->beforeHand.Transpose() * solved.hand);
+			if (isPlayer) {
+				const auto shoulder = (bones->arm.parent * bones->arm.upper).pos;
+				g_armReport = { pose.weight, hf::Length(pose.goal.point - shoulder), hf::ArmReach(bones->arm), solved.reached,
+					bones->upper->local.rotate, bones->fore->local.rotate };
+			}
 			if (g_config.openHand)
 				OpenHand(rig, bones->arm, hf::Smooth(pose.weight * 2.0f));
 		}
@@ -530,6 +544,13 @@ namespace
 		log::info("{} hand: {} of 4 fingers found{}", who, fingers, extra ? ", with extra bones in between" : "");
 		log::info("{} palm is {:.1f} units from its target, {:.1f} when last drawn (hook calls: player {}, follower {})",
 			who, hf::Length(palm - goal.point), hf::Length(drawn - goal.point), g_playerPoses.load(), g_followerPoses.load());
+		if (hf::Length(palm - goal.point) > 12.0f) {
+			const auto& r = g_armReport;
+			const bool  kept = bones->upper->local.rotate == r.upper && bones->fore->local.rotate == r.fore;
+			log::info("That is far off. Arm {} where we put it, target {} reach ({:.0f} units from the shoulder, arm is {:.0f}), strength {:.2f}, {}",
+				kept ? "is still" : "is no longer", r.reached ? "within" : "out of", r.distance, r.reach, r.weight,
+				actor->IsAnimationDriven() ? "an animation is driving the body" : "normal movement");
+		}
 	}
 
 	// Some mods swallow key events, so the keyboard is also read directly.
@@ -964,7 +985,7 @@ namespace
 		static RE::ActorHandle held;
 		if (hold && follower) {
 			held = follower->GetHandle();
-			if (follower->IsMoving())
+			if (follower->IsMoving() || followerSpeed > 15.0f)
 				follower->StopMoving(dt);
 		} else if (!hold && held) {
 			if (const auto actor = held.get())
