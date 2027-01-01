@@ -57,12 +57,13 @@ namespace hf
 			number("fCooldownSeconds", c.play.cooldownSeconds, 0, 36000);
 			number("fOfferSeconds", c.play.offerSeconds, 1, 120);
 			number("fOfferRange", c.play.offerRange, 100, 3000);
-			number("fSwingSeconds", c.play.swingSeconds, 0.1f, 1);
+			number("fSwingSeconds", c.play.swingSeconds, 0.2f, 1);
 			number("fHoldSeconds", c.play.holdSeconds, 0, 0.5f);
-			number("fFollowSeconds", c.play.followSeconds, 0.1f, 2);
-			number("fPalmHeight", c.play.palmHeight, -10, 30);
+			number("fFollowSeconds", c.play.followSeconds, 0.5f, 3);
+			number("fPalmHeight", c.play.palmHeight, -20, 30);
+			number("fBodyMotion", c.play.bodyMotion, 0, 2);
 			flag("bTakeover", c.play.takeover);
-			number("fLeadFeet", c.play.leadFeet, 0.5f, 10);
+			number("fLeadFeet", c.play.leadFeet, 0.5f, 15);
 			number("fExitFeet", c.play.exitFeet, 0, 10);
 			number("fLaneOffset", c.play.laneOffset, 35, 80);
 			number("fWalkInput", c.walkInput, 0.2f, 1);

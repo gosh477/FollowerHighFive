@@ -6,6 +6,7 @@
 //
 // Near the follower the player's movement input is replaced for a moment (the guided walk),
 // so they line up and pass at a walk. The legs still use the normal walking animation.
+// The left arm, upper spine, neck and shoulder are moved on top of whatever is playing.
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
@@ -16,6 +17,7 @@
 #include "HighFiveConfig.h"
 #include "InputRoute.h"
 
+#include <array>
 #include <atomic>
 #include <format>
 #include <fstream>
@@ -48,6 +50,7 @@ namespace
 		float x{ 0 }, y{ 0 };
 	};
 	std::atomic<StickPush>   g_stick;              // read by the input thread
+	float                    g_steerPace{ 1.0f };
 	bool                     g_wasRunning{ true };
 	bool                     g_canSteer{ false };
 	hf::Turner               g_turner;
@@ -137,11 +140,11 @@ namespace
 	// Follows the arm down from an upper arm bone. Extra bones in between are fine.
 	std::optional<Bones> FollowArm(RE::NiAVObject* upper, const char** missing)
 	{
-		static const RE::BSFixedString foreName("NPC R Forearm [RLar]");
-		static const RE::BSFixedString handName("NPC R Hand [RHnd]");
-		static const RE::BSFixedString indexName("NPC R Finger10 [RF10]");
-		static const RE::BSFixedString middleName("NPC R Finger20 [RF20]");
-		static const RE::BSFixedString pinkyName("NPC R Finger40 [RF40]");
+		static const RE::BSFixedString foreName("NPC L Forearm [LLar]");
+		static const RE::BSFixedString handName("NPC L Hand [LHnd]");
+		static const RE::BSFixedString indexName("NPC L Finger10 [LF10]");
+		static const RE::BSFixedString middleName("NPC L Finger20 [LF20]");
+		static const RE::BSFixedString pinkyName("NPC L Finger40 [LF40]");
 
 		auto fail = [&](const RE::BSFixedString& name) {
 			if (missing)
@@ -173,14 +176,14 @@ namespace
 		b.arm.index = RelativeTo(b.hand, index).pos;
 		b.arm.middle = RelativeTo(b.hand, middle).pos;
 		b.arm.pinky = RelativeTo(b.hand, pinky).pos;
-		b.arm.rightHand = true;
+		b.arm.rightHand = false;
 		return b;
 	}
 
 	// Armour can carry loose copies of these bones, so keep looking until a complete arm turns up.
 	std::optional<Bones> FindArmBelow(RE::NiAVObject* from, const char** missing)
 	{
-		static const RE::BSFixedString upperName("NPC R UpperArm [RUar]");
+		static const RE::BSFixedString upperName("NPC L UpperArm [LUar]");
 		if (!from)
 			return std::nullopt;
 		if (from->name == upperName)
@@ -196,26 +199,135 @@ namespace
 	std::optional<Bones> FindArm(RE::NiAVObject* root, const char** missing = nullptr)
 	{
 		if (missing)
-			*missing = root ? "NPC R UpperArm [RUar]" : "the whole skeleton";
+			*missing = root ? "NPC L UpperArm [LUar]" : "the whole skeleton";
 		return FindArmBelow(root, missing);
 	}
 
-	void OpenHand(const Bones& bones, float weight)
+	// Every bone a high five moves, in a fixed order.
+	struct Rig
 	{
-		static const RE::BSFixedString names[4][3] = {
-			{ "NPC R Finger10 [RF10]", "NPC R Finger11 [RF11]", "NPC R Finger12 [RF12]" },
-			{ "NPC R Finger20 [RF20]", "NPC R Finger21 [RF21]", "NPC R Finger22 [RF22]" },
-			{ "NPC R Finger30 [RF30]", "NPC R Finger31 [RF31]", "NPC R Finger32 [RF32]" },
-			{ "NPC R Finger40 [RF40]", "NPC R Finger41 [RF41]", "NPC R Finger42 [RF42]" },
+		enum Slot
+		{
+			kSpine1,
+			kSpine2,
+			kNeck,
+			kClavicle,
+			kUpper,
+			kFore,
+			kHand,
+			kFingers,  // four fingers, three bones each
+			kCount = kFingers + 12
 		};
-		constexpr float fan[4] = { 0.10f, 0.02f, -0.06f, -0.16f };
-		const auto      palm = hf::MeasurePalm(bones.arm);
+		std::array<RE::NiAVObject*, kCount> bone{};
+	};
+
+	Rig GatherRig(const Bones& arm)
+	{
+		static const RE::BSFixedString spine1("NPC Spine1 [Spn1]"), spine2("NPC Spine2 [Spn2]"), neck("NPC Neck [Neck]"), clavicle("NPC L Clavicle [LClv]");
+		static const RE::BSFixedString fingers[4][3] = {
+			{ "NPC L Finger10 [LF10]", "NPC L Finger11 [LF11]", "NPC L Finger12 [LF12]" },
+			{ "NPC L Finger20 [LF20]", "NPC L Finger21 [LF21]", "NPC L Finger22 [LF22]" },
+			{ "NPC L Finger30 [LF30]", "NPC L Finger31 [LF31]", "NPC L Finger32 [LF32]" },
+			{ "NPC L Finger40 [LF40]", "NPC L Finger41 [LF41]", "NPC L Finger42 [LF42]" },
+		};
+		Rig rig;
+		for (auto n = static_cast<RE::NiAVObject*>(arm.upper->parent); n; n = n->parent) {
+			if (n->name == clavicle)
+				rig.bone[Rig::kClavicle] = n;
+			else if (n->name == spine2)
+				rig.bone[Rig::kSpine2] = n;
+			else if (n->name == spine1)
+				rig.bone[Rig::kSpine1] = n;
+		}
+		rig.bone[Rig::kNeck] = FindBelow(rig.bone[Rig::kSpine2], neck);
+		rig.bone[Rig::kUpper] = arm.upper;
+		rig.bone[Rig::kFore] = arm.fore;
+		rig.bone[Rig::kHand] = arm.hand;
 		for (int i = 0; i < 4; ++i) {
-			const auto base = FindBelow(bones.hand, names[i][0]);
-			const auto mid = FindBelow(base, names[i][1]);
-			const auto tip = FindBelow(mid, names[i][2]);
+			const auto base = FindBelow(arm.hand, fingers[i][0]);
+			const auto mid = FindBelow(base, fingers[i][1]);
+			const auto tip = FindBelow(mid, fingers[i][2]);
 			// Only the usual layout. Anything else keeps its animated fingers.
-			if (!tip || base->parent != bones.hand || mid->parent != base || tip->parent != mid)
+			if (!tip || base->parent != arm.hand || mid->parent != base || tip->parent != mid)
+				continue;
+			rig.bone[Rig::kFingers + i * 3] = base;
+			rig.bone[Rig::kFingers + i * 3 + 1] = mid;
+			rig.bone[Rig::kFingers + i * 3 + 2] = tip;
+		}
+		return rig;
+	}
+
+	// Remembers what we wrote to each bone and what was there before. If our own pose is still in place
+	// (the game didn't animate the bone again), it is taken off first, so movement never piles up.
+	class PoseMemory
+	{
+	public:
+		bool TakeOff(const Rig& rig)
+		{
+			bool changed = false;
+			for (std::size_t i = 0; i < rig.bone.size(); ++i) {
+				const auto node = rig.bone[i];
+				auto&      m = slots[i];
+				if (node && node == m.node && node->local.rotate == m.written) {
+					node->local.rotate = m.original;
+					changed = true;
+				}
+				m.node = node;
+				if (node)
+					m.original = m.written = node->local.rotate;
+			}
+			return changed;
+		}
+		void PutOn(const Rig& rig)
+		{
+			for (std::size_t i = 0; i < rig.bone.size(); ++i)
+				if (rig.bone[i])
+					slots[i].written = rig.bone[i]->local.rotate;
+		}
+
+	private:
+		struct Slot
+		{
+			const RE::NiAVObject* node{ nullptr };  // only compared, never followed
+			RE::NiMatrix3         original, written;
+		};
+		std::array<Slot, Rig::kCount> slots{};
+	};
+
+	// Turns a bone by a rotation given in world space.
+	void TurnBone(RE::NiAVObject* node, const hf::Mat3& turn)
+	{
+		if (!node || !node->parent)
+			return;
+		const auto parent = WorldOf(node->parent).rot;
+		SetRotation(node, parent.Transpose() * turn * parent * From(node->local).rot);
+	}
+
+	// Spreads the twist and lean over the upper spine, keeps the eyes forward, and lifts the shoulder.
+	void MoveUpperBody(const Rig& rig, const hf::BodyPose& body, float heading)
+	{
+		constexpr float  rad = 0.01745329f;
+		const hf::Vec3   up{ 0, 0, 1 }, forward{ std::sin(heading), std::cos(heading), 0 };
+		const hf::Vec3   left = hf::Cross(up, forward);
+		const auto       spine1 = rig.bone[Rig::kSpine1], spine2 = rig.bone[Rig::kSpine2];
+		const float      share = spine1 && spine2 ? 0.5f : 1.0f;
+		const auto       turn = hf::AxisAngle(up, body.twist * share * rad) * hf::AxisAngle(left, body.lean * share * rad);
+		TurnBone(spine1, turn);
+		TurnBone(spine2, turn);
+		if (spine1 || spine2)
+			TurnBone(rig.bone[Rig::kNeck], hf::AxisAngle(up, -0.7f * body.twist * rad) * hf::AxisAngle(left, (body.nod - 0.5f * body.lean) * rad));
+		TurnBone(rig.bone[Rig::kClavicle], hf::AxisAngle(forward, body.shrug * rad));
+	}
+
+	void OpenHand(const Rig& rig, const hf::Arm& arm, float weight)
+	{
+		constexpr float fan[4] = { 0.10f, 0.02f, -0.06f, -0.16f };
+		const auto      palm = hf::MeasurePalm(arm);
+		for (int i = 0; i < 4; ++i) {
+			const auto base = rig.bone[Rig::kFingers + i * 3];
+			const auto mid = rig.bone[Rig::kFingers + i * 3 + 1];
+			const auto tip = rig.bone[Rig::kFingers + i * 3 + 2];
+			if (!base)
 				continue;
 			const auto open = hf::OpenFinger({ From(base->local), From(mid->local), From(tip->local) }, palm, fan[i], weight * 0.92f);
 			SetRotation(base, open.base.rot);
@@ -236,49 +348,58 @@ namespace
 		return body;
 	}
 
-	// Measures the arm for the state machine, then bends it if a high five is under way.
-	// again = second pass of the frame, which only acts if something undid the first.
-	void PoseActor(RE::Actor* actor, bool isPlayer, bool again)
+	// Measures the arm for the state machine, then poses the actor if a high five is under way.
+	// Safe to run more than once per frame.
+	void PoseActor(RE::Actor* actor, bool isPlayer)
 	{
-		static RE::NiMatrix3 written[2][3];
+		static PoseMemory memories[2];
 		++(isPlayer ? g_playerPoses : g_followerPoses);
-		auto bones = FindArm(actor->Get3D(false));
-		if (!bones) {
+		const auto found = FindArm(actor->Get3D(false));
+		if (!found) {
 			const std::scoped_lock l(g_lock);
 			(isPlayer ? g_playerBody : g_followerBody).reset();
 			return;
 		}
-		const auto& arm = bones->arm;
-		const auto  body = MeasureBody(actor, arm);
+		const auto rig = GatherRig(*found);
+		auto&      memory = memories[isPlayer ? 0 : 1];
+		const bool tookOff = memory.TakeOff(rig);
+		auto       bones = FollowArm(found->upper, nullptr);
+		if (!bones)
+			return;
 
 		hf::HandPose pose;
 		{
+			const auto             body = MeasureBody(actor, bones->arm);
 			const std::scoped_lock l(g_lock);
 			(isPlayer ? g_playerBody : g_followerBody) = body;
-			pose = isPlayer ? g_highFive.player : g_highFive.follower;
+			pose = isPlayer ? g_highFive.player.out : g_highFive.follower.out;
 		}
-		if (pose.weight <= 0.0f)
+		const auto top = rig.bone[Rig::kSpine1] ? rig.bone[Rig::kSpine1] : rig.bone[Rig::kSpine2] ? rig.bone[Rig::kSpine2] : found->upper;
+		const auto refresh = [top] {
+			RE::NiUpdateData update;
+			update.time = 0.0f;
+			update.flags = RE::NiUpdateData::Flag::kDirty;
+			top->Update(update);
+		};
+		if (!pose.Visible()) {
+			if (tookOff)
+				refresh();
 			return;
+		}
 
-		auto& mine = written[isPlayer ? 0 : 1];
-		if (again && bones->upper->local.rotate == mine[0] && bones->fore->local.rotate == mine[1] && bones->hand->local.rotate == mine[2])
-			return;
-
-		const auto solved = hf::SolveArm(arm, pose.goal, pose.weight);
-		SetRotation(bones->upper, solved.upper);
-		SetRotation(bones->fore, bones->beforeFore.Transpose() * solved.fore);
-		SetRotation(bones->hand, bones->beforeHand.Transpose() * solved.hand);
-		mine[0] = bones->upper->local.rotate;
-		mine[1] = bones->fore->local.rotate;
-		mine[2] = bones->hand->local.rotate;
-
-		if (g_config.openHand)
-			OpenHand(*bones, hf::Smooth(pose.weight * 2.0f));
-
-		RE::NiUpdateData update;
-		update.time = 0.0f;
-		update.flags = RE::NiUpdateData::Flag::kDirty;
-		bones->upper->Update(update);
+		// Body first, then the arm, so the palm still lands exactly on target.
+		MoveUpperBody(rig, pose.body, actor->GetAngleZ());
+		bones = FollowArm(found->upper, nullptr);
+		if (bones && pose.weight > 0.0f) {
+			const auto solved = hf::SolveArm(bones->arm, pose.goal, pose.weight);
+			SetRotation(bones->upper, solved.upper);
+			SetRotation(bones->fore, bones->beforeFore.Transpose() * solved.fore);
+			SetRotation(bones->hand, bones->beforeHand.Transpose() * solved.hand);
+			if (g_config.openHand)
+				OpenHand(rig, bones->arm, hf::Smooth(pose.weight * 2.0f));
+		}
+		memory.PutOn(rig);
+		refresh();
 	}
 
 	// ------------------------------------------------------------ who can high five
@@ -309,6 +430,8 @@ namespace
 			return "in a killmove";
 		if (actor->IsInRagdollState())
 			return "ragdolling";
+		if (const auto held = actor->GetEquippedObject(true); held && held->Is(RE::FormType::Light))
+			return "holding a torch in the left hand";
 		return nullptr;
 	}
 
@@ -341,7 +464,7 @@ namespace
 			const float distance = actor->GetPosition().GetDistance(player->GetPosition());
 			const char* blocker = Blocker(actor.get());
 			if (!blocker && !FindArm(actor->Get3D(false)))
-				blocker = "skeleton has no usable right arm";
+				blocker = "skeleton has no usable left arm";
 			if (!blocker && distance >= g_config.play.offerRange)
 				blocker = "too far away";
 			if (!blocker) {
@@ -456,8 +579,9 @@ namespace
 	// Turns the direction to walk into a stick push, which is relative to the camera.
 	void AimStick()
 	{
+		const float push = g_config.walkInput * g_steerPace;
 		if (const auto forward = CameraForward())
-			g_stick = StickPush{ hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 })) * g_config.walkInput, hf::Dot(g_steerDir, *forward) * g_config.walkInput };
+			g_stick = StickPush{ hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 })) * push, hf::Dot(g_steerDir, *forward) * push };
 	}
 
 	struct InputHook
@@ -647,7 +771,7 @@ namespace
 		for (int leg = 0; leg < 2; ++leg) {
 			auto       a = stops[leg];
 			auto       b = stops[leg + 1];
-			const auto steps = std::clamp(static_cast<int>(hf::Length(b - a) / 30.0f), 1, 12);
+			const auto steps = std::clamp(static_cast<int>(hf::Length(b - a) / 30.0f), 1, 22);
 			for (int i = 1; i <= steps; ++i) {
 				const auto p = hf::Lerp(a, b, static_cast<float>(i) / static_cast<float>(steps));
 				if (!RayHits(tes, filter, p + hf::Vec3{ 0, 0, 50 }, p - hf::Vec3{ 0, 0, 60 }))
@@ -688,7 +812,7 @@ namespace
 		{
 			const std::scoped_lock l(g_lock);
 			phase = g_highFive.GetPhase();
-			playerGoal = g_highFive.player.goal;
+			playerGoal = g_highFive.player.out.goal;
 		}
 		if (forced) {
 			log::info("Test key pressed");
@@ -770,7 +894,7 @@ namespace
 						plan = g_highFive.GetPlan(in);
 					}
 				}
-				const bool close = plan.valid && hf::Length(plan.beside - plan.start) < 350.0f;
+				const bool close = plan.valid && hf::Length(plan.beside - plan.start) < 650.0f;
 				clear = close && IsClear(player, plan);
 			}
 		} else {
@@ -793,10 +917,11 @@ namespace
 				in.follower = *g_followerBody;
 			event = g_highFive.Update(in);
 			phase = g_highFive.GetPhase();
-			spot = g_highFive.player.goal.point;
+			spot = g_highFive.player.out.goal.point;
 			steer = g_highFive.Steering();
 			mayTurn = g_highFive.FollowerMayTurn(in);
 			g_steerDir = g_highFive.SteerDirection();
+			g_steerPace = g_highFive.SteerPace();
 		}
 
 		static float    steerSeconds = 0.0f;
@@ -875,7 +1000,7 @@ namespace
 		switch (event) {
 		case hf::Event::kOffered:
 			g_playerPoses = g_followerPoses = 0;
-			Say("Your follower holds up a hand.");
+			Say("Your follower holds out a hand.");
 			break;
 		case hf::Event::kContact:
 			checkPlayer = true;
@@ -907,13 +1032,13 @@ namespace
 			Tick(self, dt);
 			update(self, dt);
 			if (g_awake && g_config.applyStage >= 1)
-				PoseActor(self, true, g_config.applyStage == 2);
+				PoseActor(self, true);
 		}
 		static void UpdateAnimation(RE::PlayerCharacter* self, float dt)
 		{
 			updateAnimation(self, dt);
 			if (g_awake && g_config.applyStage != 1)
-				PoseActor(self, true, false);
+				PoseActor(self, true);
 		}
 		static inline REL::Relocation<decltype(Update)>          update;
 		static inline REL::Relocation<decltype(UpdateAnimation)> updateAnimation;
@@ -927,13 +1052,13 @@ namespace
 		{
 			update(self, dt);
 			if (g_config.applyStage >= 1 && IsOurs(self))
-				PoseActor(self, false, g_config.applyStage == 2);
+				PoseActor(self, false);
 		}
 		static void UpdateAnimation(RE::Character* self, float dt)
 		{
 			updateAnimation(self, dt);
 			if (g_config.applyStage != 1 && IsOurs(self))
-				PoseActor(self, false, false);
+				PoseActor(self, false);
 		}
 		static inline REL::Relocation<decltype(Update)>          update;
 		static inline REL::Relocation<decltype(UpdateAnimation)> updateAnimation;

@@ -1,10 +1,10 @@
-# Follower High Five 0.2.5
+# Follower High Five 0.3.0
 
 DD2-style high fives for Skyrim SE/AE (made for 1.6.1170). Third person only.
-After a fight a follower raises a hand. Run past or walk up and your arm swings to meet it.
+After a fight a follower holds out a hand. Run past or walk up and your arm swings to meet it.
 As you get close the game walks you past them, then hands control back.
 
-**Status: test build.** The high five works in 1.6.1170. The high five, clap and guided walk are confirmed in game.
+**Status: test build.** The high five works in 1.6.1170. The guided walk and clap are confirmed in game. The left-hand movement is new in this version.
 
 ## Needed to play
 - SKSE64 for 1.6.1170
@@ -37,6 +37,7 @@ Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHi
 
 ## Files
 - `src/HighFiveMath.h`: arm IK
+- `src/Motion.h`: the movement itself (poses, timing, upper body)
 - `src/HighFive.h`: when to offer, swing and release
 - `src/plugin.cpp`: hooks into Skyrim
 - `src/InputRoute.h`: how key, mouse and stick input is handled around the guided walk
