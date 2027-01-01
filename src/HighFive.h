@@ -62,6 +62,7 @@ namespace hf
 		bool  playerInCombat{ false };
 		bool  playerFree{ false };    // able to high five right now
 		bool  followerFree{ false };  // a follower exists and is able to
+		bool  followerStill{ true };  // standing, or as good as
 		bool  force{ false };         // test key
 		float roll{ 0 };              // random 0..1
 		bool  pathClear{ false };     // the walk in GetPlan() has ground under it and nothing in the way
@@ -110,6 +111,14 @@ namespace hf
 		bool  LockedOn() const { return Active(); }
 
 		bool Steering() const { return steering; }
+		// The follower has to stand still from just before the hand goes up until the player is past. One who
+		// is still running when the hands should meet is the main cause of a miss.
+		bool HoldFollower() const
+		{
+			if (phase == Phase::kWaiting)
+				return settling > 0.0f;
+			return Active() && (phase != Phase::kFollow || steering || !relaxing);
+		}
 		// The follower only turns while the player is still walking up. After that the feet stay planted.
 		bool FollowerMayTurn(const Input& in) const
 		{
@@ -138,7 +147,7 @@ namespace hf
 		{
 			steering = false;
 			phase = Phase::kIdle;
-			timer = fight = calm = 0;
+			timer = fight = calm = settling = 0;
 			player.Reset();
 			follower.Reset();
 		}
@@ -173,6 +182,10 @@ namespace hf
 				if (in.playerInCombat || timer > 25.0f) {
 					Enter(Phase::kIdle);
 				} else if (in.playerFree && in.followerFree && Distance(in) < cfg.offerRange) {
+					// Let them come to a stop first, but don't wait forever.
+					settling += in.dt;
+					if (!in.followerStill && settling < 1.2f)
+						return Event::kNone;
 					Enter(Phase::kOffer);
 					touched = false;
 					closing = 0;
@@ -182,6 +195,8 @@ namespace hf
 					follower.Reset();
 					prevGap = ShoulderGap(in);
 					return Event::kOffered;
+				} else {
+					settling = 0;
 				}
 				return Event::kNone;
 
@@ -211,6 +226,7 @@ namespace hf
 		Phase phase{ Phase::kIdle };
 		float timer{ 0 }, fight{ 0 }, calm{ 0 }, cooldown{ 0 };
 		float prevGap{ 0 }, closing{ 0 };
+		float settling{ 0 };    // how long the follower has been asked to stand still
 		float clock{ 0 };       // time since the hand went up
 		float whip{ -1 };       // seconds into the final swing, negative while pulling back
 		float vary{ 1 };        // small random difference between high fives
@@ -268,6 +284,7 @@ namespace hf
 		{
 			phase = p;
 			timer = 0;
+			settling = 0;
 		}
 
 		bool TrackFight(const Input& in)

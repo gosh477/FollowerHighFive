@@ -398,6 +398,71 @@ void TestConfig()
 	Check(c.play.chance == 0.25f && c.testKey == 0 && c.play.swingSeconds == 0.42f && c.play.palmHeight == 30 && c.sound == "MyClap" && !c.messages, "ini parsing");
 }
 
+// The follower is running somewhere when it starts. Returns whether the hands met without a miss.
+struct Moving { bool offered{}, contact{}, missed{}, held{ true }, released{}; float offerSpeed{}; };
+Moving PastMovingFollower(float run, float turnRate, float braking, float followerSpeed, float followerDir, bool obeys)
+{
+	HighFive    h;
+	Moving      r;
+	Turner      turner;
+	const float dt = 1 / 60.f;
+	Vec3        pos{ 0, -700, 0 }, fpos;
+	float       heading = 0, speed = run, fspeed = followerSpeed, fyaw = followerDir;
+	bool        done = false;
+	Input       in;
+	in.dt = dt; in.playerFree = in.followerFree = in.force = true; in.roll = 0.5f;
+	for (float t = 0; t < 12; t += dt) {
+		const bool steer = h.Steering();
+		const Vec3 want = Normalize(Vec3{ fpos.x - pos.x, fpos.y - pos.y, 0 });
+		in.wish = done ? Vec3{} : want;
+		const Vec3  go = steer ? h.SteerDirection() : in.wish;
+		const float target = Length(go) < 0.1f ? 0 : steer ? 123 * h.SteerPace() : run;
+		speed += std::clamp(target - speed, -braking * dt, 900 * dt);
+		if (Length(go) > 0.1f)
+			heading += std::clamp(std::remainder(std::atan2(go.x, go.y) - heading, 6.2831853f), -turnRate * dt, turnRate * dt);
+		const Vec3 fwd{ std::sin(heading), std::cos(heading), 0 };
+		pos = pos + fwd * (speed * dt);
+		if (h.HoldFollower() && obeys)
+			fspeed = std::max(0.0f, fspeed - 500 * dt);
+		fpos = fpos + Vec3{ std::sin(followerDir), std::cos(followerDir), 0 } * (fspeed * dt);
+		if (fspeed < 1)
+			fyaw += turner.Step(std::remainder(std::atan2(pos.x - fpos.x, pos.y - fpos.y) - fyaw, 6.2831853f), h.FollowerMayTurn(in), dt);
+		const Vec3 ff{ std::sin(fyaw), std::cos(fyaw), 0 };
+		in.player = Measure(LeftArm(pos, fwd, 1), pos, fwd);
+		in.follower = Measure(LeftArm(fpos, ff, 1), fpos, ff);
+		in.followerStill = fspeed < 40;
+		in.pathClear = h.GetPlan(in).valid;
+		const Event e = h.Update(in);
+		in.force = false;
+		if (e == Event::kOffered) { r.offered = true; r.offerSpeed = fspeed; }
+		r.contact |= e == Event::kContact;
+		r.missed |= e == Event::kMissed;
+		if (h.Active() && h.GetPhase() != Phase::kFollow && !h.HoldFollower()) r.held = false;
+		if (steer && !h.Steering()) done = true;
+	}
+	r.released = !h.HoldFollower();
+	return r;
+}
+
+void TestMovingFollower()
+{
+	for (float run : { 123.f, 200.f, 360.f, 430.f, 500.f }) {
+		int runs = 0, hits = 0, misses = 0;
+		for (float turn : { 3.f, 5.f, 10.f })
+			for (float brake : { 150.f, 250.f, 400.f })
+				for (float speed : { 0.f, 120.f, 240.f, 360.f })
+					for (int k = 0; k < 12; ++k) {
+						const Moving m = PastMovingFollower(run, turn, brake, speed, k * 0.5236f, true);
+						++runs; hits += m.contact; misses += m.missed;
+						Check(m.offered && m.offerSpeed < 41, "hand goes up once the follower has stopped");
+						Check(!m.missed, "no miss when the follower was running");
+						Check(m.held && m.released, "follower is held for the high five and let go after");
+					}
+		std::printf("moving follower, player at %.0f: %d runs, %d met, %d missed\n", run, runs, hits, misses);
+	}
+	Check(PastMovingFollower(123, 5, 250, 120, 0, false).offered, "still offers if the follower won't stop");
+}
+
 int main()
 {
 	TestIK();
@@ -405,6 +470,7 @@ int main()
 	TestUpperBody();
 	TestFingers();
 	TestGuided();
+	TestMovingFollower();
 	TestInput();
 	TestConfig();
 	std::printf("%d checks, %d failed\n", checks, fails);

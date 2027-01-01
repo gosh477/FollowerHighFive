@@ -913,10 +913,34 @@ namespace
 		}
 		in.pathClear = clear;
 
+		// How fast each of them is really moving, whatever their AI or animations claim.
+		static RE::FormID speedOf = 0;
+		static hf::Vec3   followerLast, playerLast;
+		static float      followerSpeed = 0.0f, playerSpeed = 0.0f;
+		const auto        flatSpeed = [&](const hf::Vec3& now, hf::Vec3& last, float& speed) {
+			auto step = now - last;
+			step.z = 0;
+			last = now;
+			speed += (hf::Length(step) / dt - speed) * std::min(1.0f, dt * 15.0f);
+		};
+		flatSpeed(From(player->GetPosition()), playerLast, playerSpeed);
+		if (follower) {
+			if (speedOf != follower->GetFormID()) {
+				speedOf = follower->GetFormID();
+				followerLast = From(follower->GetPosition());
+				followerSpeed = follower->IsMoving() ? 200.0f : 0.0f;
+			}
+			flatSpeed(From(follower->GetPosition()), followerLast, followerSpeed);
+		} else {
+			speedOf = 0;
+		}
+		in.followerStill = followerSpeed < 40.0f;
+
 		hf::Event event;
 		hf::Vec3  spot;
 		bool      steer = false;
 		bool      mayTurn = false;
+		bool      hold = false;
 		{
 			const std::scoped_lock l(g_lock);
 			in.playerFree = in.playerFree && g_playerBody;
@@ -930,8 +954,22 @@ namespace
 			spot = g_highFive.player.out.goal.point;
 			steer = g_highFive.Steering();
 			mayTurn = g_highFive.FollowerMayTurn(in);
+			hold = g_highFive.HoldFollower();
 			g_steerDir = g_highFive.SteerDirection();
 			g_steerPace = g_highFive.SteerPace();
+		}
+
+		// Ask the follower to stand still, again each time the AI sets off. Nothing is stored on the actor, so
+		// there is nothing to undo or to end up in a save.
+		static RE::ActorHandle held;
+		if (hold && follower) {
+			held = follower->GetHandle();
+			if (follower->IsMoving())
+				follower->StopMoving(dt);
+		} else if (!hold && held) {
+			if (const auto actor = held.get())
+				actor->EvaluatePackage();
+			held.reset();
 		}
 
 		static float    steerSeconds = 0.0f;
@@ -960,6 +998,7 @@ namespace
 			const float yaw = camera ? camera->GetRuntimeData2().yaw : 0.0f;
 			log::info("Guided walk started. Camera faces ({:.2f}, {:.2f}), its yaw says ({:.2f}, {:.2f}), walking toward ({:.2f}, {:.2f})",
 				forward.x, forward.y, std::sin(yaw), std::cos(yaw), g_steerDir.x, g_steerDir.y);
+			log::info("Speeds at the start: player {:.0f}, follower {:.0f}", playerSpeed, followerSpeed);
 			g_steering = true;
 		} else if (!steer && g_steering) {
 			ReleaseControls();
@@ -1011,10 +1050,12 @@ namespace
 		case hf::Event::kOffered:
 			g_playerPoses = g_followerPoses = 0;
 			Say("Your follower holds out a hand.");
+			log::info("Follower speed as the hand goes up: {:.0f}", followerSpeed);
 			break;
 		case hf::Event::kContact:
 			checkPlayer = true;
 			Say("High five!");
+			log::info("Speeds at the smack: player {:.0f}, follower {:.0f}", playerSpeed, followerSpeed);
 			if (g_config.cameraShake > 0.0f)
 				RE::ShakeCamera(g_config.cameraShake, { spot.x, spot.y, spot.z }, 0.15f);
 			if (!g_config.sound.empty())
@@ -1024,6 +1065,7 @@ namespace
 			break;
 		case hf::Event::kMissed:
 			Say("Missed!");
+			log::info("Speeds at the miss: player {:.0f}, follower {:.0f}", playerSpeed, followerSpeed);
 			break;
 		case hf::Event::kIgnored:
 			Say("You left them hanging.");
