@@ -1,14 +1,24 @@
-# Follower High Five 0.3.4
+# Follower High Five 0.4.0
 
 DD2-style high fives for Skyrim SE/AE (made for 1.6.1170). Third person only.
 After a fight a follower holds out a hand. Run past or walk up and your arm swings to meet it.
-As you get close the game walks you past them, then hands control back.
+As you get close the game walks you past them, then hands control back. Sprint in and it turns into a passing slap.
+You can also raise your own hand and have a follower come to you.
 
-**Status: test build.** The high five works in 1.6.1170. Everything has been tried in game. This version polishes the poses.
+| Key | What it does |
+|---|---|
+| **H** | You raise a hand and the nearest follower comes over. Press again to lower it |
+| **L** | Your follower holds out a hand, no fight needed |
+
+Change both in SKSE Menu Framework, under **Follower High Five**.
+
+**Status: test build.** The high five works in 1.6.1170. New in this version and not yet tried in game: raising your own hand, the sprint slap and the menu page.
 
 ## Needed to play
 - SKSE64 for 1.6.1170
 - Address Library for SKSE Plugins (the "Anniversary Edition" file)
+
+Optional: [SKSE Menu Framework](https://www.nexusmods.com/skyrimspecialedition/mods/120352) 3 for the settings page. Without it, edit `FollowerHighFive.ini`.
 
 No ESP, Pandora or Open Animation Replacer in this version.
 
@@ -24,8 +34,8 @@ Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHi
 
 ## First test
 1. Use third person, sheathe your weapon, and stand near a humanoid follower.
-2. Press **H**. The follower should raise a hand.
-3. Walk up, then try again at a run.
+2. Press **L**. The follower should hold out a hand. Walk up, then try again at a sprint.
+3. Stand still facing them and press **H**. They should come over.
 
 | What you see | What it means |
 |---|---|
@@ -42,6 +52,7 @@ Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHi
 - `src/plugin.cpp`: hooks into Skyrim
 - `src/InputRoute.h`: how key, mouse and stick input is handled around the guided walk
 - `src/ClapSound.cpp`: plays the clap
+- `src/Menu.cpp`: the settings page in SKSE Menu Framework
 - `tools/make_clap.py`: generates the clap sounds
 - `tests/test.cpp`: runs without the game: `g++ -std=c++20 tests/test.cpp`
 

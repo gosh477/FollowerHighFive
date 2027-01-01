@@ -1,8 +1,9 @@
 #pragma once
-// Reads FollowerHighFive.ini. Unknown keys are ignored and bad values keep the default.
+// Reads and updates FollowerHighFive.ini. Unknown keys are ignored and bad values keep the default.
 #include "HighFive.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <istream>
 #include <string>
@@ -12,7 +13,9 @@ namespace hf
 	struct Config
 	{
 		Settings      play;
-		std::uint32_t testKey{ 35 };  // DirectInput scan code, 35 = H, 0 = off
+		// SKSE key codes: 0-255 keyboard, 256 and up mouse, 266 and up gamepad, 0 = off.
+		std::uint32_t raiseKey{ 35 };     // H: you raise a hand
+		std::uint32_t followerKey{ 38 };  // L: the follower holds one out
 		int           applyStage{ 2 };
 		bool          turnFollower{ true };
 		bool          messages{ true };
@@ -70,15 +73,63 @@ namespace hf
 			number("fClapVolume", c.clapVolume, 0, 1);
 			flag("bOpenHand", c.openHand);
 			number("fCameraShake", c.cameraShake, 0, 2);
-			float key_ = static_cast<float>(c.testKey), stage = static_cast<float>(c.applyStage);
-			number("iTestKey", key_, 0, 255);
+			float raise = static_cast<float>(c.raiseKey), offer = static_cast<float>(c.followerKey), stage = static_cast<float>(c.applyStage);
+			number("iRaiseHandKey", raise, 0, 281);
+			number("iFollowerKey", offer, 0, 281);
 			number("iApplyStage", stage, 0, 2);
-			c.testKey = static_cast<std::uint32_t>(key_);
+			c.raiseKey = static_cast<std::uint32_t>(raise);
+			c.followerKey = static_cast<std::uint32_t>(offer);
 			c.applyStage = static_cast<int>(stage);
 			flag("bTurnFollower", c.turnFollower);
 			flag("bMessages", c.messages);
 			if (key == "sSound")
 				c.sound = val;
 		}
+	}
+
+	// Changes one value in the text of an ini file and leaves comments and layout alone. Adds it if it is missing.
+	inline void SetIniValue(std::string& text, const std::string& key, float value)
+	{
+		char number[32];
+		std::snprintf(number, sizeof(number), "%.4g", value);
+		for (std::size_t at = 0; at < text.size();) {
+			const std::size_t stop = std::min(text.find('\n', at), text.size());
+			const std::size_t eq = text.find('=', at);
+			const std::size_t first = text.find_first_not_of(" \t", at);
+			if (eq < stop && text.compare(first, key.size(), key) == 0 && text.find_first_not_of(" \t", first + key.size()) == eq) {
+				std::size_t end = std::min(text.find(';', eq), stop);
+				const bool  comment = end < stop;
+				if (!comment && end > eq + 1 && text[end - 1] == '\r')
+					--end;
+				std::string fresh = " " + std::string(number);
+				if (comment) {
+					// Keep the comments lined up where there is room.
+					fresh.resize(std::max(fresh.size() + 1, end - eq - 1), ' ');
+				}
+				text.replace(eq + 1, end - eq - 1, fresh);
+				return;
+			}
+			at = stop + 1;
+		}
+		const char* line = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+		if (!text.empty() && text.back() != '\n')
+			text += line;
+		text += key + " = " + number + line;
+	}
+
+	// Everything the in-game menu can change.
+	inline void UpdateIni(std::string& text, const Config& c)
+	{
+		SetIniValue(text, "bEnabled", c.play.enabled);
+		SetIniValue(text, "bMessages", c.messages);
+		SetIniValue(text, "iRaiseHandKey", static_cast<float>(c.raiseKey));
+		SetIniValue(text, "iFollowerKey", static_cast<float>(c.followerKey));
+		SetIniValue(text, "fMinFightSeconds", c.play.minFightSeconds);
+		SetIniValue(text, "fChance", c.play.chance);
+		SetIniValue(text, "fCooldownSeconds", c.play.cooldownSeconds);
+		SetIniValue(text, "bTakeover", c.play.takeover);
+		SetIniValue(text, "fBodyMotion", c.play.bodyMotion);
+		SetIniValue(text, "fClapVolume", c.clapVolume);
+		SetIniValue(text, "fCameraShake", c.cameraShake);
 	}
 }

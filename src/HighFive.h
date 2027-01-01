@@ -44,7 +44,7 @@ namespace hf
 		kOffered,
 		kContact,
 		kMissed,   // the player swung but went out of reach
-		kIgnored,  // the player left them hanging
+		kIgnored,  // the player left them hanging, or nobody took the player's raised hand
 	};
 
 	struct Body
@@ -63,7 +63,8 @@ namespace hf
 		bool  playerFree{ false };    // able to high five right now
 		bool  followerFree{ false };  // a follower exists and is able to
 		bool  followerStill{ true };  // standing, or as good as
-		bool  force{ false };         // test key
+		bool  force{ false };         // key: the follower holds out a hand
+		bool  call{ false };          // key: the player raises a hand, or lowers it again
 		float roll{ 0 };              // random 0..1
 		bool  pathClear{ false };     // the walk in GetPlan() has ground under it and nothing in the way
 		Vec3  wish;                   // world direction the player is pushing, zero if none
@@ -117,11 +118,21 @@ namespace hf
 		{
 			if (phase == Phase::kWaiting)
 				return settling > 0.0f;
+			if (byPlayer)
+				return Active() && arrived && phase != Phase::kFollow;
 			return Active() && (phase != Phase::kFollow || steering || !relaxing);
 		}
+		// True when the player started it, so the follower is the one who comes over.
+		bool ByPlayer() const { return byPlayer; }
+		bool ComeOver() const { return byPlayer && !arrived && !lowering && (phase == Phase::kOffer || phase == Phase::kSwing); }
+		// How fast the two were passing each other at the smack.
+		float PassingSpeed() const { return passing; }
+
 		// The follower only turns while the player is still walking up. After that the feet stay planted.
 		bool FollowerMayTurn(const Input& in) const
 		{
+			if (byPlayer)
+				return arrived && phase == Phase::kOffer;
 			return phase == Phase::kOffer && Length(Flat(in.follower.feet - in.player.feet)) > 170.0f;
 		}
 		Vec3 SteerDirection() const { return steerDir; }
@@ -133,7 +144,7 @@ namespace hf
 		{
 			Plan p;
 			const Vec3 dir = Flat(in.follower.feet - in.player.feet);
-			if (phase != Phase::kOffer || Length(dir) < 1.0f)
+			if (phase != Phase::kOffer || byPlayer || Length(dir) < 1.0f)
 				return p;
 			const Vec3 d = Normalize(dir);
 			p.valid = true;
@@ -145,7 +156,7 @@ namespace hf
 
 		void Reset()
 		{
-			steering = false;
+			steering = byPlayer = arrived = lowering = false;
 			phase = Phase::kIdle;
 			timer = fight = calm = settling = 0;
 			player.Reset();
@@ -174,26 +185,30 @@ namespace hf
 
 			switch (phase) {
 			case Phase::kIdle:
-				if (in.force || (fightEnded && cooldown <= 0.0f && in.roll < cfg.chance))
+				if (in.call || in.force || (fightEnded && cooldown <= 0.0f && in.roll < cfg.chance)) {
+					byPlayer = in.call;
 					Enter(Phase::kWaiting);
+				}
 				return Event::kNone;
 
 			case Phase::kWaiting:
-				if (in.playerInCombat || timer > 25.0f) {
+				if (in.playerInCombat || timer > (byPlayer ? 3.0f : 25.0f)) {
 					Enter(Phase::kIdle);
 				} else if (in.playerFree && in.followerFree && Distance(in) < cfg.offerRange) {
 					// Let them come to a stop first, but don't wait forever.
 					settling += in.dt;
-					if (!in.followerStill && settling < 1.2f)
+					if (!byPlayer && !in.followerStill && settling < 1.2f)
 						return Event::kNone;
 					Enter(Phase::kOffer);
 					touched = false;
-					closing = 0;
+					closing = passing = 0;
+					arrived = lowering = false;
 					clock = 0;
 					vary = 0.92f + 0.16f * in.roll;
 					player.Reset();
 					follower.Reset();
 					prevGap = ShoulderGap(in);
+					prevOffset = Flat(in.player.feet - in.follower.feet);
 					return Event::kOffered;
 				} else {
 					settling = 0;
@@ -201,7 +216,7 @@ namespace hf
 				return Event::kNone;
 
 			case Phase::kOffer:
-				return UpdateOffer(in);
+				return byPlayer ? UpdateCall(in) : UpdateOffer(in);
 			case Phase::kSwing:
 				return UpdateSwing(in);
 
@@ -210,8 +225,9 @@ namespace hf
 				contact = Contact(in);
 				player.Touch(contact, toFollower);
 				follower.Touch(contact, -toFollower);
-				MoveBodies(keys::kSmack, keys::kSmack, 20.0f, in.dt);
-				if (timer >= cfg.holdSeconds || !CanTouch(in))
+				MoveBodies(SmackBody(), SmackBody(), 20.0f, in.dt);
+				// At a sprint the palms only brush past each other.
+				if (timer >= cfg.holdSeconds * (finish == Finish::kTorn ? 0.35f : 1.0f) || !CanTouch(in))
 					Release();
 				return Event::kNone;
 
@@ -231,6 +247,10 @@ namespace hf
 		float whip{ -1 };       // seconds into the final swing, negative while pulling back
 		float vary{ 1 };        // small random difference between high fives
 		bool  relaxing{ false };
+		bool  byPlayer{ false }, arrived{ false }, lowering{ false };
+		float passing{ 0 };
+		Vec3  prevOffset;
+		Finish finish{ Finish::kAcross };
 		bool  fighting{ false }, touched{ false };
 		Vec3  toFollower{ 0, 1, 0 };  // horizontal, player to follower
 		Vec3  contact;
@@ -385,6 +405,58 @@ namespace hf
 			if (in.dt > 0.0f)
 				closing += ((prevGap - gap) / in.dt - closing) * std::min(1.0f, in.dt * 12.0f);
 			prevGap = gap;
+			const Vec3 offset = Flat(in.player.feet - in.follower.feet);
+			if (in.dt > 0.0f)
+				passing += (Length(offset - prevOffset) / in.dt - passing) * std::min(1.0f, in.dt * 15.0f);
+			prevOffset = offset;
+		}
+
+		BodyPose SmackBody() const { return finish == Finish::kTorn ? keys::kFastSmack : keys::kSmack; }
+
+		// Near enough to stop walking over, allowing for the step or two it takes to stop.
+		bool CloseEnough(const Input& in) const
+		{
+			const float glide = std::max(0.0f, closing) * 0.15f;
+			return ShoulderGap(in) - glide * 0.5f < TouchGap(in) * 0.85f || Distance(in) - glide < 58.0f;
+		}
+
+		// The player's hand is up and the follower is on the way over.
+		Event UpdateCall(const Input& in)
+		{
+			Aim(in);
+			TrackSpeed(in);
+			clock += in.dt;
+			lowering = lowering || timer > cfg.offerSeconds || Distance(in) > cfg.offerRange * 1.3f || (in.call && timer > 0.5f);
+
+			// Stop within easy reach. Set off again if the player wanders away.
+			const float gap = ShoulderGap(in);
+			if (CloseEnough(in))
+				arrived = true;
+			else if (gap > TouchGap(in) + 45.0f)
+				arrived = false;
+
+			const float meet = TimeToMeet(in);
+			const bool  close = !lowering && (meet < 0.9f || gap < 150.0f);
+			player.Call(clock);
+			player.RaiseWeight(lowering ? -in.dt / 0.4f : in.dt / 0.3f);
+			follower.Call(clock + 2.0f);
+			follower.RaiseWeight(close ? in.dt / 0.3f : -in.dt / 0.4f);
+			MoveBodies(lowering ? BodyPose{} : keys::kCall.body, close ? keys::kCall.body : BodyPose{}, 8.0f, in.dt);
+			if (lowering && player.out.weight <= 0.0f) {
+				const bool gaveUp = timer > cfg.offerSeconds;
+				EndAll();
+				return gaveUp ? Event::kIgnored : Event::kNone;
+			}
+
+			const bool facing = Dot(in.player.forward, toFollower) > 0.2f && Dot(in.follower.forward, -toFollower) > 0.2f;
+			const bool level = std::fabs(in.player.feet.z - in.follower.feet.z) < 40.0f;
+			if (!lowering && facing && level && player.out.weight > 0.6f && follower.out.weight > 0.3f && gap < TouchGap(in) + 45.0f && meet <= cfg.swingSeconds) {
+				whip = -1.0f;
+				player.Mark();
+				follower.Mark();
+				Enter(Phase::kSwing);
+			}
+			return Event::kNone;
 		}
 
 		Event UpdateOffer(const Input& in)
@@ -396,17 +468,19 @@ namespace hf
 			const bool inRange = Distance(in) < cfg.offerRange;
 			const bool leaving = (timer > cfg.offerSeconds || !inRange) && !steering;
 			follower.Ready(clock);
-			follower.RaiseWeight(leaving ? -in.dt / 0.5f : in.dt / 0.4f);
+			// Someone sprinting in leaves no time for a leisurely wave.
+			const bool rushing = closing > 300.0f;
+			follower.RaiseWeight(leaving ? -in.dt / 0.5f : in.dt / (rushing ? 0.2f : 0.4f));
 
 			// Take over the walk once the player is close and clearly heading for the hand.
 			const Vec3  toFeet = Flat(in.follower.feet - in.player.feet);
 			const float ahead = Length(toFeet);
 			const bool  heading = Dot(Normalize(Flat(in.wish), Vec3{}), Normalize(toFeet)) > 0.5f;
 			const bool  level = std::fabs(in.player.feet.z - in.follower.feet.z) < 40.0f;
-			const bool  offered = !leaving && follower.out.weight > 0.6f;
+			const bool  offered = !leaving && follower.out.weight > (rushing ? 0.3f : 0.6f);
 			const bool  canGuide = cfg.takeover && in.pathClear && heading && !leaving && ahead > 45.0f;
 			// Running, and above all sprinting, needs room to slow down first.
-			const float braking = std::max(0.0f, closing - 130.0f) * 0.3f + std::max(0.0f, closing - 380.0f) * 1.5f;
+			const float braking = std::max(0.0f, closing - 130.0f) * 0.3f + std::max(0.0f, closing - 380.0f) * 2.0f;
 			if (canGuide && !steering && offered && ahead < TouchGap(in) * kComfort + cfg.leadFeet * kFoot + braking)
 				StartSteering(in);
 
@@ -419,7 +493,7 @@ namespace hf
 
 			if (leaving && follower.out.weight <= 0.0f && timer > cfg.offerSeconds) {
 				cooldown = cfg.cooldownSeconds * 0.5f;
-				Finish();
+				EndAll();
 				return Event::kIgnored;
 			}
 			if (canGuide && !steering)
@@ -440,14 +514,17 @@ namespace hf
 			Aim(in);
 			TrackSpeed(in);
 			contact = Contact(in);
+			if (byPlayer && (CloseEnough(in)))
+				arrived = true;
 			player.RaiseWeight(in.dt / 0.18f);
 			follower.RaiseWeight(in.dt / 0.18f);
 
 			if (whip < 0.0f) {
 				const float t = Clamp01(timer / PullSeconds());
-				player.Pull(t);
-				follower.Pull(t);
-				MoveBodies(keys::kPull.body, keys::kPull.body, 11.0f, in.dt);
+				player.Pull(t, byPlayer);
+				follower.Pull(t, byPlayer);
+				const BodyPose drawn = byPlayer ? keys::kWind.body : keys::kPull.body;
+				MoveBodies(drawn, drawn, 11.0f, in.dt);
 
 				// Stay drawn back until the other hand is nearly in reach, whatever the walking speed.
 				const float meet = TimeToMeet(in);
@@ -458,7 +535,7 @@ namespace hf
 					whip = 0.0f;
 					player.Mark();
 					follower.Mark();
-				} else if (timer > cfg.swingSeconds + (steering ? 4.0f : 1.4f)) {
+				} else if (timer > cfg.swingSeconds + (steering || byPlayer ? 4.0f : 1.4f)) {
 					return Miss();
 				}
 				return Event::kNone;
@@ -466,9 +543,10 @@ namespace hf
 
 			whip += in.dt;
 			const float t = Clamp01(whip / WhipSeconds());
-			player.Whip(t, contact, toFollower);
-			follower.Whip(t, contact, -toFollower);
-			MoveBodies(keys::kSmack, keys::kSmack, 20.0f, in.dt);
+			player.Whip(t, contact, toFollower, byPlayer);
+			follower.Whip(t, contact, -toFollower, byPlayer);
+			finish = passing > 300.0f ? Finish::kTorn : byPlayer && passing < 70.0f ? Finish::kBounce : Finish::kAcross;
+			MoveBodies(SmackBody(), SmackBody(), 20.0f, in.dt);
 			if (t >= 1.0f && CanTouch(in)) {
 				touched = true;
 				cooldown = cfg.cooldownSeconds;
@@ -477,7 +555,7 @@ namespace hf
 				Enter(Phase::kContact);
 				return Event::kContact;
 			}
-			if (whip > WhipSeconds() + (steering ? 0.5f : 0.15f))
+			if (whip > WhipSeconds() + (steering || byPlayer ? 0.5f : 0.15f))
 				return Miss();
 			return Event::kNone;
 		}
@@ -497,7 +575,7 @@ namespace hf
 			Enter(Phase::kFollow);
 		}
 
-		void Finish()
+		void EndAll()
 		{
 			player.Reset();
 			follower.Reset();
@@ -506,7 +584,8 @@ namespace hf
 
 		void UpdateFollow(const Input& in)
 		{
-			constexpr float kSweep = 0.28f, kPause = 0.04f;
+			const float     kSweep = finish == Finish::kTorn ? 0.20f : finish == Finish::kBounce ? 0.24f : 0.28f;
+			constexpr float kPause = 0.04f;
 			const float     total = touched ? std::max(cfg.followSeconds, kSweep + kPause + 0.2f) : 0.4f;
 			const float     relaxFrom = touched ? kSweep + kPause : 0.0f;
 
@@ -516,9 +595,10 @@ namespace hf
 				relaxing = true;
 			}
 			if (!relaxing) {
-				player.Sweep(timer / kSweep);
-				follower.Sweep(timer / (kSweep * (2.0f - vary)));
-				MoveBodies(keys::kRest.body, keys::kRest.body, 13.0f, in.dt);
+				player.Sweep(timer / kSweep, finish);
+				follower.Sweep(timer / (kSweep * (2.0f - vary)), finish);
+				const BodyPose end = Performer::End(finish).body;
+				MoveBodies(end, end, 13.0f, in.dt);
 			} else {
 				const float t = Clamp01((timer - relaxFrom) / (total - relaxFrom));
 				player.Relax(t);
@@ -530,7 +610,7 @@ namespace hf
 			// Hold on until the body has settled, and until the walk is over.
 			const bool settled = player.out.body.Size() < 0.3f && follower.out.body.Size() < 0.3f;
 			if (timer >= total && (settled || timer > total + 1.0f) && !steering)
-				Finish();
+				EndAll();
 		}
 	};
 }

@@ -10,15 +10,18 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
-// windows.h arrives through DirectXTK and turns PlaySound into PlaySoundA.
+// windows.h arrives through DirectXTK and renames PlaySound and GetObject.
 #undef PlaySound
+#undef GetObject
 
 #include "ClapSound.h"
 #include "HighFiveConfig.h"
 #include "InputRoute.h"
+#include "Menu.h"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <format>
 #include <fstream>
 #include <mutex>
@@ -42,7 +45,11 @@ namespace
 	std::optional<hf::Body>  g_followerBody;
 	std::atomic<RE::FormID>  g_followerID{ 0 };
 	std::atomic<bool>        g_awake{ false };  // false = hooks do nothing at all
-	std::atomic<bool>        g_forced{ false };
+	std::atomic<bool>        g_forced{ false };    // key: the follower holds out a hand
+	std::atomic<bool>        g_called{ false };    // key: you raise yours
+	std::atomic<int>         g_capture{ 0 };       // the menu is waiting for a new key: 1 = raise hand, 2 = follower
+	std::atomic<bool>        g_captured{ false };  // it got one, so save
+	std::atomic<long long>   g_menuDrawn{ 0 };     // when the menu page was last on screen, in ms
 	std::atomic<bool>        g_steering{ false };  // the guided walk has the controls
 	hf::Vec3                 g_steerDir;           // main thread only
 	struct StickPush
@@ -524,6 +531,45 @@ namespace
 	}
 
 
+	// Runs a method from the game's own Actor script. Returns false if the script engine won't take it.
+	template <class... Args>
+	bool CallActorScript(RE::Actor* actor, const char* name, Args... args)
+	{
+		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		if (!vm)
+			return false;
+		RE::BSScript::Variable self;
+		self.Pack(actor);
+		auto object = self.GetObject();
+		if (!object)
+			return false;
+		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> nothing;
+		return vm->DispatchMethodCall(object, name, RE::MakeFunctionArguments(std::move(args)...), nothing);
+	}
+
+	// Brings the follower over to the player: a jog, then a walk for the last few steps. Each request ends by
+	// itself, so there is nothing to clean up. Asked again if their AI stops them or the player moves off.
+	void WalkOver(RE::Actor* follower, RE::PlayerCharacter* player, float speed, float dt, bool first)
+	{
+		static hf::Vec3 goal;
+		static float    sinceAsked = 0.0f, stalled = 0.0f;
+		static bool     closeBy = false;
+		const auto      here = From(player->GetPosition());
+		const float     distance = hf::Length(here - From(follower->GetPosition()));
+		const bool      nowClose = distance < (closeBy ? 260.0f : 220.0f);
+		sinceAsked += dt;
+		stalled = speed < 20.0f ? stalled + dt : 0.0f;
+		const bool ask = first || nowClose != closeBy || (sinceAsked > 0.4f && hf::Length(here - goal) > 70.0f) || (sinceAsked > 0.6f && stalled > 0.4f);
+		if (!ask)
+			return;
+		const bool ok = CallActorScript(follower, "PathToReference", static_cast<RE::TESObjectREFR*>(player), nowClose ? 0.35f : 1.0f);
+		if (first)
+			log::info("{} {} units away", ok ? "Follower is coming over from" : "Could not ask the follower to come over from", static_cast<int>(distance));
+		closeBy = nowClose;
+		goal = here;
+		sinceAsked = stalled = 0.0f;
+	}
+
 	// How far a hand is from where we put it last frame. Large = another mod or the game moved it.
 	void LogHandError(const char* who, RE::Actor* actor, const hf::PalmGoal& goal)
 	{
@@ -554,19 +600,37 @@ namespace
 	}
 
 	// Some mods swallow key events, so the keyboard is also read directly.
-	void PollTestKey()
+	long long Milliseconds()
 	{
-		static bool wasDown = false;
+		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	bool KeysAllowed()
+	{
+		const auto ui = RE::UI::GetSingleton();
+		const auto controls = RE::ControlMap::GetSingleton();
+		return ui && controls && !g_capture && !ui->GameIsPaused() && !ui->IsMenuOpen(RE::Console::MENU_NAME) &&
+		       controls->GetRuntimeData().textEntryCount == 0 && !menu::IsOpen();
+	}
+
+	void PollKeys()
+	{
+		static bool raiseDown = false, followerDown = false;
+		// The menu was closed while it waited for a key, so stop waiting.
+		if (g_capture && Milliseconds() - g_menuDrawn > 500)
+			g_capture = 0;
 		const auto  input = RE::BSInputDeviceManager::GetSingleton();
 		const auto  keyboard = input ? input->GetKeyboard() : nullptr;
-		const auto  ui = RE::UI::GetSingleton();
-		const auto  controls = RE::ControlMap::GetSingleton();
-		if (!g_config.testKey || !keyboard || !ui || !controls)
+		if (!keyboard)
 			return;
-		const bool down = keyboard->IsPressed(g_config.testKey);
-		if (down && !wasDown && !ui->GameIsPaused() && !ui->IsMenuOpen(RE::Console::MENU_NAME) && controls->GetRuntimeData().textEntryCount == 0)
-			g_forced = true;
-		wasDown = down;
+		const auto check = [&](std::uint32_t key, bool& wasDown, std::atomic<bool>& flag) {
+			const bool down = key > 0 && key < 256 && keyboard->IsPressed(key);
+			if (down && !wasDown && KeysAllowed())
+				flag = true;
+			wasDown = down;
+		};
+		check(g_config.raiseKey, raiseDown, g_called);
+		check(g_config.followerKey, followerDown, g_forced);
 	}
 
 	// ------------------------------------------------------------ guided walk
@@ -821,7 +885,7 @@ namespace
 	void Tick(RE::PlayerCharacter* player, float dt)
 	{
 		static bool        ticked = false;
-		static bool        testing = false;   // this attempt came from the test key
+		static bool        testing = false;   // this attempt came from one of the keys
 		static float       waited = 0.0f;
 		static bool        checkPlayer = false;
 		static std::string lastWhy;
@@ -831,12 +895,13 @@ namespace
 
 		if (!ticked) {
 			ticked = true;
-			log::info("Running. Test key code is {}", g_config.testKey);
+			log::info("Running. Keys: you {}, follower {}", g_config.raiseKey, g_config.followerKey);
 			// Done this late so it wraps every other mod's hook on the same spot.
 			g_canSteer = InputHook::Install();
 		}
-		PollTestKey();
+		PollKeys();
 		const bool forced = g_forced.exchange(false);
+		const bool called = g_called.exchange(false);
 
 		hf::Phase phase;
 		hf::PalmGoal playerGoal;
@@ -845,8 +910,8 @@ namespace
 			phase = g_highFive.GetPhase();
 			playerGoal = g_highFive.player.out.goal;
 		}
-		if (forced) {
-			log::info("Test key pressed");
+		if (forced || called) {
+			log::info("{}", called ? "You raise a hand (key)" : "Follower key pressed");
 			if (phase == hf::Phase::kIdle) {
 				testing = true;
 				waited = 0.0f;
@@ -906,6 +971,7 @@ namespace
 		in.playerInCombat = player->IsInCombat();
 		in.playerFree = !PlayerBlocker(player);
 		in.force = forced;
+		in.call = called;
 		in.wish = g_steering ? g_steerDir : MoveWish();
 		in.roll = std::uniform_real_distribution<float>(0.0f, 1.0f)(random);
 
@@ -962,6 +1028,9 @@ namespace
 		bool      steer = false;
 		bool      mayTurn = false;
 		bool      hold = false;
+		bool      come = false;
+		bool      byPlayer = false;
+		float     passing = 0.0f;
 		{
 			const std::scoped_lock l(g_lock);
 			in.playerFree = in.playerFree && g_playerBody;
@@ -976,6 +1045,9 @@ namespace
 			steer = g_highFive.Steering();
 			mayTurn = g_highFive.FollowerMayTurn(in);
 			hold = g_highFive.HoldFollower();
+			come = g_highFive.ComeOver();
+			byPlayer = g_highFive.ByPlayer();
+			passing = g_highFive.PassingSpeed();
 			g_steerDir = g_highFive.SteerDirection();
 			g_steerPace = g_highFive.SteerPace();
 		}
@@ -983,11 +1055,17 @@ namespace
 		// Ask the follower to stand still, again each time the AI sets off. Nothing is stored on the actor, so
 		// there is nothing to undo or to end up in a save.
 		static RE::ActorHandle held;
+		static bool            coming = false;
+		if (come && follower) {
+			held = follower->GetHandle();
+			WalkOver(follower.get(), player, followerSpeed, dt, !coming);
+		}
+		coming = come;
 		if (hold && follower) {
 			held = follower->GetHandle();
 			if (follower->IsMoving() || followerSpeed > 15.0f)
 				follower->StopMoving(dt);
-		} else if (!hold && held) {
+		} else if (!hold && !come && held) {
 			if (const auto actor = held.get())
 				actor->EvaluatePackage();
 			held.reset();
@@ -1070,15 +1148,16 @@ namespace
 		switch (event) {
 		case hf::Event::kOffered:
 			g_playerPoses = g_followerPoses = 0;
-			Say("Your follower holds out a hand.");
+			Say(byPlayer ? "You raise a hand." : "Your follower holds out a hand.");
 			log::info("Follower speed as the hand goes up: {:.0f}", followerSpeed);
 			break;
 		case hf::Event::kContact:
 			checkPlayer = true;
 			Say("High five!");
 			log::info("Speeds at the smack: player {:.0f}, follower {:.0f}", playerSpeed, followerSpeed);
+			log::info("Passing at {:.0f}", passing);
 			if (g_config.cameraShake > 0.0f)
-				RE::ShakeCamera(g_config.cameraShake, { spot.x, spot.y, spot.z }, 0.15f);
+				RE::ShakeCamera(g_config.cameraShake * (passing > 300.0f ? 1.5f : 1.0f), { spot.x, spot.y, spot.z }, 0.15f);
 			if (!g_config.sound.empty())
 				RE::PlaySound(g_config.sound.c_str());
 			else
@@ -1089,7 +1168,7 @@ namespace
 			log::info("Speeds at the miss: player {:.0f}, follower {:.0f}", playerSpeed, followerSpeed);
 			break;
 		case hf::Event::kIgnored:
-			Say("You left them hanging.");
+			Say(byPlayer ? "Nobody came." : "You left them hanging.");
 			break;
 		case hf::Event::kNone:
 			break;
@@ -1153,32 +1232,157 @@ namespace
 		log::info("Hooks installed");
 	}
 
+	// SKSE's numbering, which keeps keyboard, mouse and gamepad apart. 0 = not a button.
+	std::uint32_t KeyCode(const RE::ButtonEvent* button)
+	{
+		const auto id = button->GetIDCode();
+		switch (button->GetDevice()) {
+		case RE::INPUT_DEVICE::kKeyboard:
+			return id < 256 ? id : 0;
+		case RE::INPUT_DEVICE::kMouse:
+			return SKSE::InputMap::kMacro_MouseButtonOffset + id;
+		case RE::INPUT_DEVICE::kGamepad:
+			{
+				const auto key = SKSE::InputMap::GamepadMaskToKeycode(id);
+				return key < SKSE::InputMap::kMaxMacros ? key : 0;
+			}
+		default:
+			return 0;
+		}
+	}
+
+	// While the menu waits for a new key, takes the next press. Returns true if it used the event.
+	bool CaptureKey(RE::InputEvent* event)
+	{
+		const int  which = g_capture;
+		const auto button = event ? event->AsButtonEvent() : nullptr;
+		if (!which || !button || !button->IsDown())
+			return false;
+		const auto key = KeyCode(button);
+		// Left and right click stay free, they work the menu.
+		if (key == 0 || key == SKSE::InputMap::kMacro_MouseButtonOffset || key == SKSE::InputMap::kMacro_MouseButtonOffset + 1)
+			return false;
+		constexpr std::uint32_t kEscape = 1;
+		if (key != kEscape) {
+			auto& mine = which == 1 ? g_config.raiseKey : g_config.followerKey;
+			auto& other = which == 1 ? g_config.followerKey : g_config.raiseKey;
+			if (other == key)
+				other = mine;  // never both on one key
+			mine = key;
+			g_captured = true;
+		}
+		g_capture = 0;
+		return true;
+	}
+
 	class KeySink : public RE::BSTEventSink<RE::InputEvent*>
 	{
 	public:
 		RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* events, RE::BSTEventSource<RE::InputEvent*>*) override
 		{
-			const auto ui = RE::UI::GetSingleton();
-			if (!events || !g_config.testKey || !ui || ui->GameIsPaused() || ui->IsMenuOpen(RE::Console::MENU_NAME))
+			if (!events || !KeysAllowed())
 				return RE::BSEventNotifyControl::kContinue;
 			for (auto e = *events; e; e = e->next) {
 				const auto button = e->AsButtonEvent();
-				if (button && button->GetDevice() == RE::INPUT_DEVICE::kKeyboard && button->IsDown() && button->GetIDCode() == g_config.testKey)
+				const auto key = button && button->IsDown() ? KeyCode(button) : 0;
+				if (key != 0 && key == g_config.raiseKey)
+					g_called = true;
+				else if (key != 0 && key == g_config.followerKey)
 					g_forced = true;
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
 	};
 
+	// ------------------------------------------------------------ settings
+
+	constexpr auto kIniPath = "Data/SKSE/Plugins/FollowerHighFive.ini";
+	constexpr auto kClapPath = "Data/SKSE/Plugins/FollowerHighFive";
+	bool           g_saveFailed = false;
+
+	void SaveConfig()
+	{
+		std::string text;
+		if (std::ifstream in(kIniPath, std::ios::binary); in)
+			text.assign(std::istreambuf_iterator<char>(in), {});
+		hf::UpdateIni(text, g_config);
+		std::ofstream out(kIniPath, std::ios::binary | std::ios::trunc);
+		out << text;
+		out.flush();
+		g_saveFailed = !out;
+		log::info("{}", g_saveFailed ? "Could not save the settings" : "Settings saved");
+	}
+
+	void KeyRow(const char* what, int which, std::uint32_t& key)
+	{
+		const bool waiting = g_capture == which;
+		const auto name = key ? SKSE::InputMap::GetKeyName(key) : std::string("none");
+		menu::Text(waiting ? std::format("{}: press a key, or Escape to keep {}", what, name).c_str() : std::format("{}: {}", what, name).c_str());
+		if (waiting) {
+			if (menu::Button(std::format("Cancel##{}", which).c_str()))
+				g_capture = 0;
+			return;
+		}
+		if (menu::Button(std::format("Change##{}", which).c_str()))
+			g_capture = which;
+		menu::SameLine();
+		if (menu::Button(std::format("Turn off##{}", which).c_str())) {
+			key = 0;
+			g_captured = true;
+		}
+	}
+
+	void __stdcall RenderMenu()
+	{
+		g_menuDrawn = Milliseconds();
+		auto& play = g_config.play;
+		bool  changed = g_captured.exchange(false);
+
+		menu::Heading("Keys");
+		KeyRow("You raise a hand and a follower comes over", 1, g_config.raiseKey);
+		KeyRow("Your follower holds out a hand", 2, g_config.followerKey);
+
+		menu::Heading("After a fight");
+		changed |= menu::Slider("Chance of a high five", play.chance, 0.0f, 1.0f, "%.2f");
+		changed |= menu::Slider("Shortest fight that counts (seconds)", play.minFightSeconds, 0.0f, 60.0f, "%.0f");
+		changed |= menu::Slider("Wait between them (seconds)", play.cooldownSeconds, 0.0f, 600.0f, "%.0f");
+
+		menu::Heading("Feel");
+		changed |= menu::Checkbox("Walk me past the follower", play.takeover);
+		changed |= menu::Slider("Body movement", play.bodyMotion, 0.0f, 2.0f, "%.1f");
+		changed |= menu::Slider("Camera shake", g_config.cameraShake, 0.0f, 1.0f, "%.2f");
+		if (menu::Slider("Clap volume", g_config.clapVolume, 0.0f, 1.0f, "%.2f")) {
+			clap::Load(kClapPath, g_config.clapVolume);
+			clap::Play(0);
+			changed = true;
+		}
+
+		menu::Heading("General");
+		changed |= menu::Checkbox("Mod enabled", play.enabled);
+		changed |= menu::Checkbox("Show messages on screen", g_config.messages);
+		if (g_saveFailed)
+			menu::Text("The settings could not be saved. They will last until you quit.");
+
+		if (changed) {
+			{
+				const std::scoped_lock l(g_lock);
+				g_highFive.cfg = play;
+			}
+			SaveConfig();
+		}
+	}
+
+	bool __stdcall MenuInput(void* event) { return CaptureKey(static_cast<RE::InputEvent*>(event)); }
+
 	void LoadConfig()
 	{
-		std::ifstream file("Data/SKSE/Plugins/FollowerHighFive.ini");
+		std::ifstream file(kIniPath);
 		if (file)
 			hf::ReadConfig(file, g_config);
 		else
 			log::warn("FollowerHighFive.ini not found, using defaults");
 		g_highFive.cfg = g_config.play;
-		const int claps = clap::Load("Data/SKSE/Plugins/FollowerHighFive", g_config.clapVolume);
+		const int claps = clap::Load(kClapPath, g_config.clapVolume);
 		log::info("{} clap sounds loaded", claps);
 	}
 
@@ -1192,6 +1396,10 @@ namespace
 					input->AddEventSink(&sink);
 				break;
 			}
+		case SKSE::MessagingInterface::kDataLoaded:
+			log::info("{}", menu::AddPage("Follower High Five/Settings", RenderMenu, MenuInput) ? "Added a page to SKSE Menu Framework" :
+			                                                                                     "SKSE Menu Framework not found, settings come from the ini only");
+			break;
 		case SKSE::MessagingInterface::kPreLoadGame:
 		case SKSE::MessagingInterface::kNewGame:
 			{
