@@ -1,4 +1,4 @@
-# Follower High Five 0.3.1
+# Follower High Five 0.3.2
 
 DD2-style high fives for Skyrim SE/AE (made for 1.6.1170). Third person only.
 After a fight a follower holds out a hand. Run past or walk up and your arm swings to meet it.

@@ -15,7 +15,7 @@ namespace hf
 		float offerRange{ 1000.0f };   // follower only holds a hand up within this distance
 		float swingSeconds{ 0.42f };  // pull back plus smack
 		float holdSeconds{ 0.07f };
-		float followSeconds{ 0.95f }; // sweep across the body, pause, relax
+		float followSeconds{ 0.80f }; // sweep across the body, pause, relax
 		float palmHeight{ -2.0f };    // contact height above the shoulders
 		float bodyMotion{ 1.0f };     // how much the upper body joins in
 
@@ -489,7 +489,7 @@ namespace hf
 
 		void UpdateFollow(const Input& in)
 		{
-			constexpr float kSweep = 0.32f, kPause = 0.14f;
+			constexpr float kSweep = 0.28f, kPause = 0.04f;
 			const float     total = touched ? std::max(cfg.followSeconds, kSweep + kPause + 0.2f) : 0.4f;
 			const float     relaxFrom = touched ? kSweep + kPause : 0.0f;
 
