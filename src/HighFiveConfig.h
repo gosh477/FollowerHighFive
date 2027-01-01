@@ -1,11 +1,13 @@
 #pragma once
-// Reads and updates FollowerHighFive.ini. Unknown keys are ignored and bad values keep the default.
+// Reads, writes and updates FollowerHighFive.ini. Unknown keys are ignored and bad values keep the default.
+#include "DefaultIni.h"
 #include "HighFive.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <istream>
+#include <sstream>
 #include <string>
 
 namespace hf
@@ -14,8 +16,7 @@ namespace hf
 	{
 		Settings      play;
 		// SKSE key codes: 0-255 keyboard, 256 and up mouse, 266 and up gamepad, 0 = off.
-		std::uint32_t raiseKey{ 35 };     // H: you raise a hand
-		std::uint32_t followerKey{ 38 };  // L: the follower holds one out
+		std::uint32_t followerKey{ 38 };  // L: the follower holds out a hand
 		int           applyStage{ 2 };
 		bool          turnFollower{ true };
 		bool          messages{ true };
@@ -26,20 +27,28 @@ namespace hf
 		std::string   sound;
 	};
 
-	inline void ReadConfig(std::istream& in, Config& c)
+	// Splits "key = value ; note". Returns false for anything else.
+	inline bool ParseIniLine(std::string line, std::string& key, std::string& value)
 	{
-		auto trim = [](std::string s) {
+		auto trim = [](const std::string& s) {
 			const auto a = s.find_first_not_of(" \t\r\n");
 			return a == std::string::npos ? std::string{} : s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
 		};
-		std::string line;
+		line = line.substr(0, line.find(';'));
+		const auto eq = line.find('=');
+		if (eq == std::string::npos)
+			return false;
+		key = trim(line.substr(0, eq));
+		value = trim(line.substr(eq + 1));
+		return !key.empty();
+	}
+
+	inline void ReadConfig(std::istream& in, Config& c)
+	{
+		std::string line, key, val;
 		while (std::getline(in, line)) {
-			line = trim(line.substr(0, line.find(';')));
-			const auto eq = line.find('=');
-			if (eq == std::string::npos)
+			if (!ParseIniLine(line, key, val))
 				continue;
-			const std::string key = trim(line.substr(0, eq));
-			const std::string val = trim(line.substr(eq + 1));
 
 			auto number = [&](const char* name, float& out, float lo, float hi) {
 				if (key != name)
@@ -73,11 +82,9 @@ namespace hf
 			number("fClapVolume", c.clapVolume, 0, 1);
 			flag("bOpenHand", c.openHand);
 			number("fCameraShake", c.cameraShake, 0, 2);
-			float raise = static_cast<float>(c.raiseKey), offer = static_cast<float>(c.followerKey), stage = static_cast<float>(c.applyStage);
-			number("iRaiseHandKey", raise, 0, 281);
+			float offer = static_cast<float>(c.followerKey), stage = static_cast<float>(c.applyStage);
 			number("iFollowerKey", offer, 0, 281);
 			number("iApplyStage", stage, 0, 2);
-			c.raiseKey = static_cast<std::uint32_t>(raise);
 			c.followerKey = static_cast<std::uint32_t>(offer);
 			c.applyStage = static_cast<int>(stage);
 			flag("bTurnFollower", c.turnFollower);
@@ -88,10 +95,8 @@ namespace hf
 	}
 
 	// Changes one value in the text of an ini file and leaves comments and layout alone. Adds it if it is missing.
-	inline void SetIniValue(std::string& text, const std::string& key, float value)
+	inline void SetIniText(std::string& text, const std::string& key, const std::string& value)
 	{
-		char number[32];
-		std::snprintf(number, sizeof(number), "%.4g", value);
 		for (std::size_t at = 0; at < text.size();) {
 			const std::size_t stop = std::min(text.find('\n', at), text.size());
 			const std::size_t eq = text.find('=', at);
@@ -101,7 +106,7 @@ namespace hf
 				const bool  comment = end < stop;
 				if (!comment && end > eq + 1 && text[end - 1] == '\r')
 					--end;
-				std::string fresh = " " + std::string(number);
+				std::string fresh = " " + value;
 				if (comment) {
 					// Keep the comments lined up where there is room.
 					fresh.resize(std::max(fresh.size() + 1, end - eq - 1), ' ');
@@ -114,7 +119,36 @@ namespace hf
 		const char* line = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
 		if (!text.empty() && text.back() != '\n')
 			text += line;
-		text += key + " = " + number + line;
+		text += key + " = " + value + line;
+	}
+
+	inline void SetIniValue(std::string& text, const std::string& key, float value)
+	{
+		char number[32];
+		std::snprintf(number, sizeof(number), "%.4g", value);
+		SetIniText(text, key, number);
+	}
+
+	// The current default file with the player's own values in it. An update can add settings and change the notes
+	// this way without touching anything the player chose. An empty text gives the plain defaults.
+	inline std::string FreshIni(const std::string& theirs)
+	{
+		std::string fresh, line, key, value;
+		for (const char* c = kDefaultIni; *c; ++c) {
+			if (*c == '\n' && (fresh.empty() || fresh.back() != '\r'))
+				fresh += '\r';
+			fresh += *c;
+		}
+		std::istringstream known(fresh);
+		std::string        keys = "\n";
+		while (std::getline(known, line))
+			if (ParseIniLine(line, key, value))
+				keys += key + "\n";
+		std::istringstream old(theirs);
+		while (std::getline(old, line))
+			if (ParseIniLine(line, key, value) && keys.find("\n" + key + "\n") != std::string::npos)
+				SetIniText(fresh, key, value);
+		return fresh;
 	}
 
 	// Everything the in-game menu can change.
@@ -122,7 +156,6 @@ namespace hf
 	{
 		SetIniValue(text, "bEnabled", c.play.enabled);
 		SetIniValue(text, "bMessages", c.messages);
-		SetIniValue(text, "iRaiseHandKey", static_cast<float>(c.raiseKey));
 		SetIniValue(text, "iFollowerKey", static_cast<float>(c.followerKey));
 		SetIniValue(text, "fMinFightSeconds", c.play.minFightSeconds);
 		SetIniValue(text, "fChance", c.play.chance);

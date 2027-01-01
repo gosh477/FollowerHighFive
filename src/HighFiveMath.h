@@ -165,6 +165,13 @@ namespace hf
 		Vec3  operator*(const Vec3& p) const { return pos + rot * (p * scale); }
 	};
 
+	// The local transform that puts a child exactly at world, wherever its parent has gone.
+	inline Xform LocalFor(const Xform& parent, const Xform& world)
+	{
+		const Mat3 back = parent.rot.Transpose();
+		return { back * world.rot, back * (world.pos - parent.pos) * (1.0f / parent.scale), world.scale / parent.scale };
+	}
+
 	// ---------------------------------------------------------------- arm IK
 
 	struct Arm

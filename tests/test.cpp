@@ -2,7 +2,6 @@
 #include "../src/HighFiveConfig.h"
 #include "../src/InputRoute.h"
 #include <cstdio>
-#include <fstream>
 #include <random>
 #include <sstream>
 using namespace hf;
@@ -214,6 +213,14 @@ void TestUpperBody()
 	Check((AxisAngle(up, 20 * rad) * left).y < -0.3f, "twist takes the left shoulder back");
 	Check((AxisAngle(left, 10 * rad) * up).y > 0.1f, "lean goes forward");
 	Check((AxisAngle(forward, 8 * rad) * left).z > 0.1f, "shrug lifts the left shoulder");
+	// The follower's neck stays put however the spine below it turns.
+	for (int i = 0; i < 2000; ++i) {
+		const Xform below{ RandRot(), { R(-5, 5), R(-5, 5), R(-5, 5) }, R(0.9f, 1.1f) }, neck{ RandRot(), { R(-5, 5), R(-5, 5), 20 }, 1 };
+		const Xform was = below * neck;
+		const Xform turned{ AxisAngle(up, R(-0.5f, 0.5f)) * below.rot, below.pos, below.scale };
+		const Xform now = turned * LocalFor(turned, was);
+		Check(Length(now.pos - was.pos) < 1e-3f && Length(now.rot * up - was.rot * up) < 1e-3f && Length(now.rot * left - was.rot * left) < 1e-3f, "pinned neck doesn't move");
+	}
 	// Turning a bone in world space through its parent, as TurnBone does.
 	for (int i = 0; i < 2000; ++i) {
 		const Mat3 parent = RandRot(), local = RandRot(), turn = AxisAngle(up, R(-0.5f, 0.5f));
@@ -222,7 +229,7 @@ void TestUpperBody()
 		Check(Length(got * v - want * v) < 1e-3f, "world turns survive the trip through the parent");
 	}
 	// No pose may bend the wrist past comfort or bring the hand up against the head or neck.
-	for (const Key& k : { keys::kReady, keys::kPull, keys::kSweep, keys::kRest, keys::kCall, keys::kWind, keys::kTorn, keys::kTrail, keys::kBounce, keys::kDrop })
+	for (const Key& k : { keys::kReady, keys::kPull, keys::kSweep, keys::kRest, keys::kTorn, keys::kTrail })
 		for (float scale : { 0.92f, 1.0f, 1.08f }) {
 			Arm        a = LeftArm({}, forward, scale, k.body);
 			const auto p = SolveArm(a, FromKey(k, Facing{}, Vec3{ -17 * scale, 0, 105 * scale }, 46 * scale), 1);
@@ -394,9 +401,9 @@ void TestInput()
 void TestConfig()
 {
 	Config             c;
-	std::istringstream s("[General]\r\nfChance = 0.25 ; note\niRaiseHandKey=0\nfSwingSeconds=junk\nfPalmHeight=999\nsSound = MyClap\nbMessages=0\n");
+	std::istringstream s("[General]\r\nfChance = 0.25 ; note\niFollowerKey=0\nfSwingSeconds=junk\nfPalmHeight=999\nsSound = MyClap\nbMessages=0\n");
 	ReadConfig(s, c);
-	Check(c.play.chance == 0.25f && c.raiseKey == 0 && c.followerKey == 38 && c.play.swingSeconds == 0.42f && c.play.palmHeight == 30 && c.sound == "MyClap" && !c.messages, "ini parsing");
+	Check(c.play.chance == 0.25f && c.followerKey == 0 && c.play.swingSeconds == 0.42f && c.play.palmHeight == 30 && c.sound == "MyClap" && !c.messages, "ini parsing");
 
 	// Changing settings in the menu must not disturb the rest of the file.
 	std::string text = "[General]\r\nfChance = 0.75           ; 0 to 1\r\n  fChanceX = 1\r\nbMessages=1\r\nsSound =";
@@ -404,24 +411,32 @@ void TestConfig()
 	SetIniValue(text, "bMessages", 0);
 	SetIniValue(text, "iFollowerKey", 257);
 	Check(text == "[General]\r\nfChance = 0.5            ; 0 to 1\r\n  fChanceX = 1\r\nbMessages= 0\r\nsSound =\r\niFollowerKey = 257\r\n", "one value changes, the rest stays");
-	for (const char* path : { "../dist/SKSE/Plugins/FollowerHighFive.ini", "dist/SKSE/Plugins/FollowerHighFive.ini" }) {
-		std::ifstream file(path, std::ios::binary);
-		if (!file)
-			continue;
-		const std::string original{ std::istreambuf_iterator<char>(file), {} };
-		std::istringstream first(original);
-		Config             shipped;
-		ReadConfig(first, shipped);
-		std::string same = original;
-		UpdateIni(same, shipped);
-		Check(same.size() == original.size() && std::count(same.begin(), same.end(), '\n') == std::count(original.begin(), original.end(), '\n'), "saving unchanged settings keeps the layout");
-		shipped.play.chance = 1; shipped.play.cooldownSeconds = 0; shipped.raiseKey = 260; shipped.followerKey = 0; shipped.messages = false; shipped.clapVolume = 0.35f;
-		UpdateIni(same, shipped);
-		std::istringstream again(same);
-		Config             back;
-		ReadConfig(again, back);
-		Check(back.play.chance == 1 && back.play.cooldownSeconds == 0 && back.raiseKey == 260 && back.followerKey == 0 && !back.messages && back.clapVolume == 0.35f && back.play.laneOffset == shipped.play.laneOffset, "settings survive saving");
+	const std::string first = FreshIni("");
+	Config            code, made;
+	{
+		std::istringstream in(first);
+		ReadConfig(in, made);
 	}
+	// The file written on the first launch has to say the same as the defaults in the code.
+	Check(made.play.chance == code.play.chance && made.play.minFightSeconds == code.play.minFightSeconds && made.play.cooldownSeconds == code.play.cooldownSeconds && made.play.offerSeconds == code.play.offerSeconds && made.play.offerRange == code.play.offerRange, "first ini: when");
+	Check(made.play.swingSeconds == code.play.swingSeconds && made.play.holdSeconds == code.play.holdSeconds && made.play.followSeconds == code.play.followSeconds && made.play.palmHeight == code.play.palmHeight && made.play.bodyMotion == code.play.bodyMotion, "first ini: feel");
+	Check(made.play.takeover == code.play.takeover && made.play.leadFeet == code.play.leadFeet && made.play.exitFeet == code.play.exitFeet && made.play.laneOffset == code.play.laneOffset && made.walkInput == code.walkInput, "first ini: walk");
+	Check(made.followerKey == 38 && made.clapVolume == code.clapVolume && made.cameraShake == code.cameraShake && made.openHand == code.openHand && made.turnFollower == code.turnFollower && made.messages == code.messages && made.applyStage == code.applyStage && made.sound.empty() && made.play.enabled, "first ini: the rest");
+	Check(FreshIni(first) == first, "a file that is up to date is left alone");
+	std::string same = first;
+	UpdateIni(same, made);
+	Check(same == first, "saving unchanged settings changes nothing");
+
+	// An update meets a file from an older version: values stay, retired settings go, new ones appear.
+	const std::string updated = FreshIni("[General]\nbMessages = 0\niRaiseHandKey = 35\n[Keys]\niFollowerKey = 257 ; mine\nfChance=1\nfFollowSeconds = 0.95\nsSound = My Clap\n");
+	Config            kept;
+	{
+		std::istringstream in(updated);
+		ReadConfig(in, kept);
+	}
+	Check(!kept.messages && kept.followerKey == 257 && kept.play.chance == 1 && kept.play.followSeconds == 0.95f && kept.sound == "My Clap", "an update keeps the player's values");
+	Check(updated.find("iRaiseHandKey") == std::string::npos && updated.find("fLaneOffset = 58") != std::string::npos && updated.find("mine") == std::string::npos, "an update tidies the rest");
+	Check(FreshIni(updated) == updated, "updating twice changes nothing");
 }
 
 // The follower is running somewhere when it starts. Returns whether the hands met without a miss.
@@ -550,72 +565,6 @@ void TestSprint()
 	}
 }
 
-// The player raises a hand and the follower walks over, the way plugin.cpp drives them.
-struct Called { bool raised{}, contact{}, missed{}, ignored{}, over{}; float gap{ 99 }, nearest{ 999 }, seconds{}; };
-Called CallOver(float from, float angle, float playerSpeed, float walk, float run, float fps, bool comes = true, float cancelAt = -1)
-{
-	HighFive    h;
-	Called      r;
-	const float dt = 1 / fps;
-	Vec3        pos, fpos{ std::sin(angle) * from, std::cos(angle) * from, 0 };
-	const Vec3  fwd{ 0, 1, 0 };
-	float       speed = 0;
-	Vec3        ff = Normalize(pos - fpos);
-	Input       in;
-	in.dt = dt; in.playerFree = in.followerFree = in.call = true; in.roll = 0.5f;
-	for (float t = 0; t < 22; t += dt) {
-		pos = pos + fwd * (playerSpeed * dt);
-		const Vec3  to = Vec3{ pos.x - fpos.x, pos.y - fpos.y, 0 };
-		const float target = comes && h.ComeOver() ? (Length(to) > 230 ? run : walk) : 0;
-		speed += std::clamp(target - speed, -500 * dt, 600 * dt);
-		if (speed > 1)
-			ff = Normalize(Lerp(ff, Normalize(to), std::min(1.0f, dt * 8)));
-		fpos = fpos + ff * (speed * dt);
-		in.player = Measure(LeftArm(pos, fwd, 1), pos, fwd);
-		in.follower = Measure(LeftArm(fpos, ff, 1), fpos, ff);
-		in.followerStill = speed < 40;
-		if (cancelAt > 0 && t >= cancelAt) { in.call = true; cancelAt = -1; }
-		const Event e = h.Update(in);
-		in.call = false;
-		Check(!h.Steering(), "a raised hand never takes over the controls");
-		r.raised |= h.player.out.weight > 0.9f;
-		if (!r.contact)
-			r.nearest = std::min(r.nearest, Length(to));
-		r.missed |= e == Event::kMissed;
-		r.ignored |= e == Event::kIgnored;
-		if (e == Event::kContact) {
-			r.contact = true;
-			r.seconds = t;
-			const Arm pa = LeftArm(pos, fwd, 1, h.player.out.body), fa = LeftArm(fpos, ff, 1, h.follower.out.body);
-			r.gap = Length(Apply(pa, SolveArm(pa, h.player.out.goal, h.player.out.weight)).palm - Apply(fa, SolveArm(fa, h.follower.out.goal, h.follower.out.weight)).palm);
-		}
-	}
-	r.over = !h.Active() && h.GetPhase() == Phase::kIdle && !h.ComeOver() && !h.HoldFollower();
-	return r;
-}
-
-void TestCall()
-{
-	int runs = 0, hits = 0;
-	float nearest = 999;
-	for (float from : { 90.f, 150.f, 300.f, 600.f, 900.f })
-		for (float angle : { -1.1f, -0.6f, 0.f, 0.6f, 1.1f })
-			for (float mine : { 0.f, 40.f })
-				for (float walk : { 80.f, 126.f, 180.f })
-					for (float fps : { 30.f, 60.f, 144.f }) {
-						const Called c = CallOver(from, angle, mine * (std::fabs(angle) < 0.1f ? 1 : 0), walk, 360, fps);
-						++runs; hits += c.contact; nearest = std::min(nearest, c.nearest);
-						Check(c.raised && c.contact && !c.missed, "follower comes over and the hands meet");
-						Check(c.gap < 0.5f, "palms meet when called over");
-						Check(c.nearest > 40, "follower stops short of the player");
-						Check(c.over, "everything is released afterwards");
-					}
-	std::printf("called over: %d of %d met, closest the bodies came %.0f\n", hits, runs, nearest);
-	const Called alone = CallOver(600, 0, 0, 126, 360, 60, false);
-	Check(alone.ignored && !alone.contact && alone.over, "hand goes down if nobody comes");
-	const Called quit = CallOver(900, 0, 0, 126, 360, 60, true, 1.0f);
-	Check(!quit.contact && !quit.missed && quit.over, "pressing again lowers the hand");
-}
 
 int main()
 {
@@ -626,7 +575,6 @@ int main()
 	TestGuided();
 	TestMovingFollower();
 	TestSprint();
-	TestCall();
 	TestInput();
 	TestConfig();
 	std::printf("%d checks, %d failed\n", checks, fails);

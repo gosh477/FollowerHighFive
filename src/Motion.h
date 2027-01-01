@@ -51,15 +51,9 @@ namespace hf
 		inline constexpr Key kPull{ { -10, 35, -14 }, { 1, 0.1f, 0 }, { -0.1f, 1, 0.05f }, { -0.7f, 0.1f, -1 }, { 24, -3, 8, 0 } };
 		inline constexpr Key kSweep{ { 29, 0, -2 }, { 0.35f, -1, 0 }, { 0.6f, -0.3f, 1 }, { -0.1f, 0.6f, -1 }, { -15, 6, 1, 0 } };
 		inline constexpr Key kRest{ { 31, -12, -6 }, { -0.75f, -0.65f, 0 }, { 0.3f, -0.6f, 0.75f }, { 0, 0.7f, -1 }, { -15, 5, 0, 0 } };
-		// Your own raised hand, calling someone over.
-		inline constexpr Key kCall{ { 24, 13, 9 }, { 1, 0.1f, 0 }, { 0, 0.15f, 1 }, { 0, 0.7f, -1 }, { 4, 0, 5, 0 } };
-		inline constexpr Key kWind{ { 10, 20, 9 }, { 1, 0.1f, 0.15f }, { -0.15f, 0.3f, 1 }, { -0.2f, 0.5f, -1 }, { 16, -2, 7, 0 } };  // drawn back from there
 		// After a slap at a sprint the hands are torn apart: out to the side, then trailing behind.
 		inline constexpr Key kTorn{ { 7, 38, -3 }, { 1, -0.1f, 0 }, { 0.1f, 0.9f, 0.25f }, { -0.4f, 0, -1 }, { 14, 2, 4, 0 } };
 		inline constexpr Key kTrail{ { -17, 30, -18 }, { 1, 0.2f, -0.2f }, { -0.3f, 1, -0.25f }, { -0.8f, 0.1f, -1 }, { 26, 2, 3, 0 } };
-		// After a standing one they bounce off and drop on their own side.
-		inline constexpr Key kBounce{ { 20, 13, 2 }, { 1, 0.1f, 0 }, { 0.15f, 0.15f, 1 }, { 0.2f, 0.45f, -1 }, { 2, 0, 3, 0 } };
-		inline constexpr Key kDrop{ { 21, 13, -11 }, { 0.8f, -0.4f, -0.2f }, { 0.6f, 0.3f, 0.8f }, { 0, 0.2f, -1 }, { 0, 1, 1, 0 } };
 		inline constexpr BodyPose kSmack{ -10, 7, 4, 0 };
 		inline constexpr BodyPose kFastSmack{ 2, 5, 5, 0 };
 	}
@@ -101,7 +95,6 @@ namespace hf
 	{
 		kAcross,  // walking or jogging: sweeps on across the body
 		kTorn,    // sprinting: the speed pulls the hands apart and back
-		kBounce,  // standing face to face: springs back and drops
 	};
 
 	// One person's side of the high five.
@@ -144,19 +137,19 @@ namespace hf
 			out.goal.point = out.goal.point + face.World({ std::sin(clock * 1.3f + 1.0f) * 0.7f, std::sin(clock * 0.9f) * 0.6f, std::sin(clock * 2.1f) * 0.8f });
 		}
 
-		void Pull(float t, bool raised)
+		void Pull(float t)
 		{
-			out.goal = Blend(Start(), FromKey(raised ? keys::kWind : keys::kPull, face, shoulder, reach), Smooth(t));
+			out.goal = Blend(Start(), FromKey(keys::kPull, face, shoulder, reach), Smooth(t));
 		}
 
-		// Low and out, then up and in, fastest at the end. A raised hand comes straight forward instead.
-		void Whip(float t, const Vec3& contact, const Vec3& toOther, bool raised)
+		// Low and out, then up and in, fastest at the end.
+		void Whip(float t, const Vec3& contact, const Vec3& toOther)
 		{
 			const PalmGoal a = Start();
 			const PalmGoal b = Touching(contact, toOther);
 			const float    s = std::pow(Clamp01(t), 1.5f);
 			BlendHand(out.goal, a, b, s);
-			const Vec3 control = Lerp(a.point, b.point, 0.5f) + face.World(raised ? Vec3{ 1, 3, 3 } : Vec3{ -2, 5, -8 }) * (reach / 46.0f);
+			const Vec3 control = Lerp(a.point, b.point, 0.5f) + face.World({ -2, 5, -8 }) * (reach / 46.0f);
 			out.goal.point = Curve(a.point, control, b.point, s);
 		}
 
@@ -166,15 +159,8 @@ namespace hf
 			out.weight = 1.0f;
 		}
 
-		// A hand raised high to call someone over.
-		void Call(float clock)
-		{
-			out.goal = FromKey(keys::kCall, face, shoulder, reach);
-			out.goal.point = out.goal.point + face.World({ std::sin(clock * 1.1f) * 0.6f, std::sin(clock * 1.7f) * 0.9f, std::sin(clock * 1.4f) * 0.6f });
-		}
-
-		static const Key& Middle(Finish f) { return f == Finish::kTorn ? keys::kTorn : f == Finish::kBounce ? keys::kBounce : keys::kSweep; }
-		static const Key& End(Finish f) { return f == Finish::kTorn ? keys::kTrail : f == Finish::kBounce ? keys::kDrop : keys::kRest; }
+		static const Key& Middle(Finish f) { return f == Finish::kTorn ? keys::kTorn : keys::kSweep; }
+		static const Key& End(Finish f) { return f == Finish::kTorn ? keys::kTrail : keys::kRest; }
 
 		// Follow-through, slowing down as it arrives.
 		void Sweep(float t, Finish f)

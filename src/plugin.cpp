@@ -10,9 +10,8 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
-// windows.h arrives through DirectXTK and renames PlaySound and GetObject.
+// windows.h arrives through DirectXTK and turns PlaySound into PlaySoundA.
 #undef PlaySound
-#undef GetObject
 
 #include "ClapSound.h"
 #include "HighFiveConfig.h"
@@ -22,11 +21,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -46,11 +47,8 @@ namespace
 	std::atomic<RE::FormID>  g_followerID{ 0 };
 	std::atomic<bool>        g_awake{ false };  // false = hooks do nothing at all
 	std::atomic<bool>        g_forced{ false };    // key: the follower holds out a hand
-	std::atomic<bool>        g_called{ false };    // key: you raise yours
-	std::atomic<int>         g_capture{ 0 };       // the menu is waiting for a new key: 1 = raise hand, 2 = follower
+	std::atomic<bool>        g_capture{ false };   // the menu is waiting for a new key
 	std::atomic<bool>        g_captured{ false };  // it got one, so save
-	std::atomic<RE::FormID>  g_comingID{ 0 };      // follower who has been told to come over
-	std::atomic<RE::FormID>  g_releaseID{ 0 };     // the same, from a loaded save
 	std::atomic<long long>   g_menuDrawn{ 0 };     // when the menu page was last on screen, in ms
 	std::atomic<bool>        g_steering{ false };  // the guided walk has the controls
 	hf::Vec3                 g_steerDir;           // main thread only
@@ -276,21 +274,31 @@ namespace
 			for (std::size_t i = 0; i < rig.bone.size(); ++i) {
 				const auto node = rig.bone[i];
 				auto&      m = slots[i];
+				if (node && node == m.node && m.moved && node->local.translate == m.writtenAt) {
+					node->local.translate = m.originalAt;
+					changed = true;
+				}
 				if (node && node == m.node && node->local.rotate == m.written) {
 					node->local.rotate = m.original;
 					changed = true;
 				}
 				m.node = node;
-				if (node)
+				m.moved = false;
+				if (node) {
 					m.original = m.written = node->local.rotate;
+					m.originalAt = m.writtenAt = node->local.translate;
+				}
 			}
 			return changed;
 		}
 		void PutOn(const Rig& rig)
 		{
 			for (std::size_t i = 0; i < rig.bone.size(); ++i)
-				if (rig.bone[i])
+				if (rig.bone[i]) {
 					slots[i].written = rig.bone[i]->local.rotate;
+					slots[i].writtenAt = rig.bone[i]->local.translate;
+					slots[i].moved = !(slots[i].writtenAt == slots[i].originalAt);
+				}
 		}
 
 	private:
@@ -298,6 +306,8 @@ namespace
 		{
 			const RE::NiAVObject* node{ nullptr };  // only compared, never followed
 			RE::NiMatrix3         original, written;
+			RE::NiPoint3          originalAt, writtenAt;  // only the neck is ever moved, the rest just turn
+			bool                  moved{ false };
 		};
 		std::array<Slot, Rig::kCount> slots{};
 	};
@@ -312,18 +322,33 @@ namespace
 	}
 
 	// Spreads the twist and lean over the upper spine, keeps the eyes forward, and lifts the shoulder.
-	void MoveUpperBody(const Rig& rig, const hf::BodyPose& body, float heading)
+	//
+	// keepHead leaves the head exactly where the game has it, and everything hanging off it. Followers need that:
+	// sweeping their head along with the smack made the teeth show through closed lips.
+	void MoveUpperBody(const Rig& rig, hf::BodyPose body, float heading, bool keepHead)
 	{
+		const auto neck = rig.bone[Rig::kNeck];
+		if (keepHead) {
+			if (!neck || !neck->parent)
+				return;
+			body.lean = body.nod = 0.0f;  // without the head these only stretch the neck
+		}
 		constexpr float  rad = 0.01745329f;
 		const hf::Vec3   up{ 0, 0, 1 }, forward{ std::sin(heading), std::cos(heading), 0 };
 		const hf::Vec3   left = hf::Cross(up, forward);
 		const auto       spine1 = rig.bone[Rig::kSpine1], spine2 = rig.bone[Rig::kSpine2];
+		const auto       hips = spine1 ? spine1->parent : spine2 ? spine2->parent : nullptr;  // below everything that turns
+		const auto       before = RelativeTo(hips, neck);
 		const float      share = spine1 && spine2 ? 0.5f : 1.0f;
 		const auto       turn = hf::AxisAngle(up, body.twist * share * rad) * hf::AxisAngle(left, body.lean * share * rad);
 		TurnBone(spine1, turn);
 		TurnBone(spine2, turn);
-		if (spine1 || spine2)
-			TurnBone(rig.bone[Rig::kNeck], hf::AxisAngle(up, -0.7f * body.twist * rad) * hf::AxisAngle(left, (body.nod - 0.5f * body.lean) * rad));
+		if (keepHead) {
+			const auto local = hf::LocalFor(RelativeTo(hips, neck->parent), before);
+			SetRotation(neck, local.rot);
+			neck->local.translate = { local.pos.x, local.pos.y, local.pos.z };
+		} else if (spine1 || spine2)
+			TurnBone(neck, hf::AxisAngle(up, -0.7f * body.twist * rad) * hf::AxisAngle(left, (body.nod - 0.5f * body.lean) * rad));
 		TurnBone(rig.bone[Rig::kClavicle], hf::AxisAngle(forward, body.shrug * rad));
 	}
 
@@ -407,7 +432,7 @@ namespace
 		}
 
 		// Body first, then the arm, so the palm still lands exactly on target.
-		MoveUpperBody(rig, pose.body, actor->GetAngleZ());
+		MoveUpperBody(rig, pose.body, actor->GetAngleZ(), !isPlayer);
 		bones = FollowArm(found->upper, nullptr);
 		if (bones && pose.weight > 0.0f) {
 			const auto solved = hf::SolveArm(bones->arm, pose.goal, pose.weight);
@@ -533,98 +558,6 @@ namespace
 	}
 
 
-	// Runs a method from the game's own Actor script. Returns false if the script engine won't take it.
-	template <class... Args>
-	bool CallActorScript(RE::Actor* actor, const char* name, Args... args)
-	{
-		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-		if (!vm)
-			return false;
-		RE::BSScript::Variable self;
-		self.Pack(actor);
-		auto object = self.GetObject();
-		if (!object)
-			return false;
-		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> nothing;
-		return vm->DispatchMethodCall(object, name, RE::MakeFunctionArguments(std::move(args)...), nothing);
-	}
-
-	// Brings the follower over to the player.
-	//
-	// The game's "keep this offset from that actor" order with no offset at all simply means "go to them". It
-	// outranks the follow package, which plain path requests do not. Unlike those it lasts until it is taken
-	// back, so Stop() must follow, and OnSave below covers a save made in between.
-	class WalkOver
-	{
-	public:
-		void Update(RE::Actor* follower, RE::PlayerCharacter* player, float speed, float dt)
-		{
-			const float distance = hf::Length(From(player->GetPosition()) - From(follower->GetPosition()));
-			if (g_comingID != follower->GetFormID()) {
-				Stop();
-				g_comingID = follower->GetFormID();
-				asked = still = total = 0.0f;
-				tries = 0;
-				moving = false;
-				const auto package = follower->GetCurrentPackage();
-				log::info("Asking the follower to come over from {:.0f} units away (package {:08X}, AI {})", distance,
-					package ? package->GetFormID() : 0, follower->IsAIEnabled() ? "on" : "off");
-				Ask(follower, player);
-				return;
-			}
-			asked += dt;
-			total += dt;
-			still = speed < 20.0f ? still + dt : 0.0f;
-			if (!moving && speed > 50.0f) {
-				moving = true;
-				log::info("Follower set off after {:.1f}s, on try {} ({})", total, tries, Method());
-			}
-			// Turning round and setting off takes a moment, so give each try plenty of time.
-			if (asked > 1.6f && still > 1.2f) {
-				log::info("Follower is not moving, {:.0f} units away. Trying again", distance);
-				Ask(follower, player);
-			}
-		}
-
-		// Takes the order back. Safe to call at any time.
-		static void Stop()
-		{
-			if (const RE::FormID id = g_comingID.exchange(0))
-				Clear(RE::TESForm::LookupByID<RE::Actor>(id));
-		}
-
-		static void Clear(RE::Actor* follower)
-		{
-			if (follower && !CallActorScript(follower, "ClearKeepOffsetFromActor"))
-				log::info("Could not release the follower");
-		}
-
-	private:
-		float asked{ 0 }, still{ 0 }, total{ 0 };
-		int   tries{ 0 };
-		bool  moving{ false };
-
-		// Every second try uses the other way of asking, in case a follower mod blocks the first.
-		const char* Method() const { return tries % 2 == 1 ? "keep offset" : "path to player"; }
-
-		void Ask(RE::Actor* follower, RE::PlayerCharacter* player)
-		{
-			++tries;
-			asked = still = 0.0f;
-			bool ok = false;
-			if (tries % 2 == 1) {
-				// Offset and angles are zero. Beyond 200 units they jog, then walk, and stop by themselves at 50.
-				ok = CallActorScript(follower, "KeepOffsetFromActor", static_cast<RE::Actor*>(player), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 200.0f, 50.0f);
-			} else {
-				Clear(follower);
-				ok = CallActorScript(follower, "PathToReference", static_cast<RE::TESObjectREFR*>(player), 0.6f);
-			}
-			if (!ok)
-				log::info("The script engine refused the request ({})", Method());
-		}
-	};
-	WalkOver g_walkOver;
-
 	// How far a hand is from where we put it last frame. Large = another mod or the game moved it.
 	void LogHandError(const char* who, RE::Actor* actor, const hf::PalmGoal& goal)
 	{
@@ -668,24 +601,21 @@ namespace
 		       controls->GetRuntimeData().textEntryCount == 0 && !menu::IsOpen();
 	}
 
-	void PollKeys()
+	void PollKey()
 	{
-		static bool raiseDown = false, followerDown = false;
+		static bool wasDown = false;
 		// The menu was closed while it waited for a key, so stop waiting.
 		if (g_capture && Milliseconds() - g_menuDrawn > 500)
-			g_capture = 0;
+			g_capture = false;
 		const auto  input = RE::BSInputDeviceManager::GetSingleton();
 		const auto  keyboard = input ? input->GetKeyboard() : nullptr;
 		if (!keyboard)
 			return;
-		const auto check = [&](std::uint32_t key, bool& wasDown, std::atomic<bool>& flag) {
-			const bool down = key > 0 && key < 256 && keyboard->IsPressed(key);
-			if (down && !wasDown && KeysAllowed())
-				flag = true;
-			wasDown = down;
-		};
-		check(g_config.raiseKey, raiseDown, g_called);
-		check(g_config.followerKey, followerDown, g_forced);
+		const auto key = g_config.followerKey;
+		const bool down = key > 0 && key < 256 && keyboard->IsPressed(key);
+		if (down && !wasDown && KeysAllowed())
+			g_forced = true;
+		wasDown = down;
 	}
 
 	// ------------------------------------------------------------ guided walk
@@ -940,7 +870,7 @@ namespace
 	void Tick(RE::PlayerCharacter* player, float dt)
 	{
 		static bool        ticked = false;
-		static bool        testing = false;   // this attempt came from one of the keys
+		static bool        testing = false;   // this attempt came from the key
 		static float       waited = 0.0f;
 		static bool        checkPlayer = false;
 		static std::string lastWhy;
@@ -950,13 +880,12 @@ namespace
 
 		if (!ticked) {
 			ticked = true;
-			log::info("Running. Keys: you {}, follower {}", g_config.raiseKey, g_config.followerKey);
+			log::info("Running. Follower key is {}", g_config.followerKey);
 			// Done this late so it wraps every other mod's hook on the same spot.
 			g_canSteer = InputHook::Install();
 		}
-		PollKeys();
+		PollKey();
 		const bool forced = g_forced.exchange(false);
-		const bool called = g_called.exchange(false);
 
 		hf::Phase phase;
 		hf::PalmGoal playerGoal;
@@ -965,8 +894,8 @@ namespace
 			phase = g_highFive.GetPhase();
 			playerGoal = g_highFive.player.out.goal;
 		}
-		if (forced || called) {
-			log::info("{}", called ? "You raise a hand (key)" : "Follower key pressed");
+		if (forced) {
+			log::info("Follower key pressed");
 			if (phase == hf::Phase::kIdle) {
 				testing = true;
 				waited = 0.0f;
@@ -1026,7 +955,6 @@ namespace
 		in.playerInCombat = player->IsInCombat();
 		in.playerFree = !PlayerBlocker(player);
 		in.force = forced;
-		in.call = called;
 		in.wish = g_steering ? g_steerDir : MoveWish();
 		in.roll = std::uniform_real_distribution<float>(0.0f, 1.0f)(random);
 
@@ -1083,8 +1011,6 @@ namespace
 		bool      steer = false;
 		bool      mayTurn = false;
 		bool      hold = false;
-		bool      come = false;
-		bool      byPlayer = false;
 		float     passing = 0.0f;
 		{
 			const std::scoped_lock l(g_lock);
@@ -1100,8 +1026,6 @@ namespace
 			steer = g_highFive.Steering();
 			mayTurn = g_highFive.FollowerMayTurn(in);
 			hold = g_highFive.HoldFollower();
-			come = g_highFive.ComeOver();
-			byPlayer = g_highFive.ByPlayer();
 			passing = g_highFive.PassingSpeed();
 			g_steerDir = g_highFive.SteerDirection();
 			g_steerPace = g_highFive.SteerPace();
@@ -1110,25 +1034,11 @@ namespace
 		// Ask the follower to stand still, again each time the AI sets off. Nothing is stored on the actor, so
 		// there is nothing to undo or to end up in a save.
 		static RE::ActorHandle held;
-		if (come && follower) {
-			held = follower->GetHandle();
-			g_walkOver.Update(follower.get(), player, followerSpeed, dt);
-		} else {
-			WalkOver::Stop();
-		}
-		// A game saved while the follower was on the way over still has them coming. Call that off.
-		if (const RE::FormID id = g_releaseID) {
-			if (const auto actor = RE::TESForm::LookupByID<RE::Actor>(id); actor && actor->Is3DLoaded()) {
-				g_releaseID = 0;
-				log::info("This game was saved while a follower was coming over. Letting them go");
-				WalkOver::Clear(actor);
-			}
-		}
 		if (hold && follower) {
 			held = follower->GetHandle();
 			if (follower->IsMoving() || followerSpeed > 15.0f)
 				follower->StopMoving(dt);
-		} else if (!hold && !come && held) {
+		} else if (!hold && held) {
 			if (const auto actor = held.get())
 				actor->EvaluatePackage();
 			held.reset();
@@ -1211,7 +1121,7 @@ namespace
 		switch (event) {
 		case hf::Event::kOffered:
 			g_playerPoses = g_followerPoses = 0;
-			Say(byPlayer ? "You raise a hand." : "Your follower holds out a hand.");
+			Say("Your follower holds out a hand.");
 			log::info("Follower speed as the hand goes up: {:.0f}", followerSpeed);
 			break;
 		case hf::Event::kContact:
@@ -1231,7 +1141,7 @@ namespace
 			log::info("Speeds at the miss: player {:.0f}, follower {:.0f}", playerSpeed, followerSpeed);
 			break;
 		case hf::Event::kIgnored:
-			Say(byPlayer ? "Nobody came." : "You left them hanging.");
+			Say("You left them hanging.");
 			break;
 		case hf::Event::kNone:
 			break;
@@ -1317,9 +1227,8 @@ namespace
 	// While the menu waits for a new key, takes the next press. Returns true if it used the event.
 	bool CaptureKey(RE::InputEvent* event)
 	{
-		const int  which = g_capture;
 		const auto button = event ? event->AsButtonEvent() : nullptr;
-		if (!which || !button || !button->IsDown())
+		if (!g_capture || !button || !button->IsDown())
 			return false;
 		const auto key = KeyCode(button);
 		// Left and right click stay free, they work the menu.
@@ -1327,14 +1236,10 @@ namespace
 			return false;
 		constexpr std::uint32_t kEscape = 1;
 		if (key != kEscape) {
-			auto& mine = which == 1 ? g_config.raiseKey : g_config.followerKey;
-			auto& other = which == 1 ? g_config.followerKey : g_config.raiseKey;
-			if (other == key)
-				other = mine;  // never both on one key
-			mine = key;
+			g_config.followerKey = key;
 			g_captured = true;
 		}
-		g_capture = 0;
+		g_capture = false;
 		return true;
 	}
 
@@ -1348,9 +1253,7 @@ namespace
 			for (auto e = *events; e; e = e->next) {
 				const auto button = e->AsButtonEvent();
 				const auto key = button && button->IsDown() ? KeyCode(button) : 0;
-				if (key != 0 && key == g_config.raiseKey)
-					g_called = true;
-				else if (key != 0 && key == g_config.followerKey)
+				if (key != 0 && key == g_config.followerKey)
 					g_forced = true;
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -1363,33 +1266,50 @@ namespace
 	constexpr auto kClapPath = "Data/SKSE/Plugins/FollowerHighFive";
 	bool           g_saveFailed = false;
 
-	void SaveConfig()
+	// Empty if there is no file yet. Nothing if there is one that can't be read, so it is never overwritten blindly.
+	std::optional<std::string> ReadIni()
 	{
-		std::string text;
-		if (std::ifstream in(kIniPath, std::ios::binary); in)
-			text.assign(std::istreambuf_iterator<char>(in), {});
-		hf::UpdateIni(text, g_config);
+		std::error_code error;
+		if (!std::filesystem::exists(kIniPath, error))
+			return error ? std::nullopt : std::optional<std::string>(std::in_place);
+		std::ifstream in(kIniPath, std::ios::binary);
+		std::string   text{ std::istreambuf_iterator<char>(in), {} };
+		if (!in.is_open() || in.bad())
+			return std::nullopt;
+		return text;
+	}
+
+	bool WriteIni(const std::string& text)
+	{
 		std::ofstream out(kIniPath, std::ios::binary | std::ios::trunc);
 		out << text;
 		out.flush();
-		g_saveFailed = !out;
+		return static_cast<bool>(out);
+	}
+
+	void SaveConfig()
+	{
+		const auto old = ReadIni();
+		auto       text = hf::FreshIni(old.value_or(""));
+		hf::UpdateIni(text, g_config);
+		g_saveFailed = !old || !WriteIni(text);
 		log::info("{}", g_saveFailed ? "Could not save the settings" : "Settings saved");
 	}
 
-	void KeyRow(const char* what, int which, std::uint32_t& key)
+	void KeyRow(const char* what)
 	{
-		const bool waiting = g_capture == which;
+		auto&      key = g_config.followerKey;
 		const auto name = key ? SKSE::InputMap::GetKeyName(key) : std::string("none");
-		menu::Text(waiting ? std::format("{}: press a key, or Escape to keep {}", what, name).c_str() : std::format("{}: {}", what, name).c_str());
-		if (waiting) {
-			if (menu::Button(std::format("Cancel##{}", which).c_str()))
-				g_capture = 0;
+		menu::Text(g_capture ? std::format("{}: press a key, or Escape to keep {}", what, name).c_str() : std::format("{}: {}", what, name).c_str());
+		if (g_capture) {
+			if (menu::Button("Cancel"))
+				g_capture = false;
 			return;
 		}
-		if (menu::Button(std::format("Change##{}", which).c_str()))
-			g_capture = which;
+		if (menu::Button("Change"))
+			g_capture = true;
 		menu::SameLine();
-		if (menu::Button(std::format("Turn off##{}", which).c_str())) {
+		if (menu::Button("Turn off")) {
 			key = 0;
 			g_captured = true;
 		}
@@ -1401,9 +1321,8 @@ namespace
 		auto& play = g_config.play;
 		bool  changed = g_captured.exchange(false);
 
-		menu::Heading("Keys");
-		KeyRow("You raise a hand and a follower comes over", 1, g_config.raiseKey);
-		KeyRow("Your follower holds out a hand", 2, g_config.followerKey);
+		menu::Heading("Key");
+		KeyRow("Your follower holds out a hand");
 
 		menu::Heading("After a fight");
 		changed |= menu::Slider("Chance of a high five", play.chance, 0.0f, 1.0f, "%.2f");
@@ -1437,41 +1356,23 @@ namespace
 
 	bool __stdcall MenuInput(void* event) { return CaptureKey(static_cast<RE::InputEvent*>(event)); }
 
+	// Builds the settings file on the first launch. After an update it adds whatever is new and keeps the player's values.
 	void LoadConfig()
 	{
-		std::ifstream file(kIniPath);
-		if (file)
-			hf::ReadConfig(file, g_config);
-		else
-			log::warn("FollowerHighFive.ini not found, using defaults");
+		if (const auto old = ReadIni()) {
+			const auto         text = hf::FreshIni(*old);
+			std::istringstream lines(text);
+			hf::ReadConfig(lines, g_config);
+			if (text != *old) {
+				const bool wrote = WriteIni(text);
+				log::info("{} FollowerHighFive.ini", !wrote ? "Could not write" : old->empty() ? "Created" : "Updated");
+			}
+		} else {
+			log::warn("FollowerHighFive.ini can't be read, using defaults and leaving it alone");
+		}
 		g_highFive.cfg = g_config.play;
 		const int claps = clap::Load(kClapPath, g_config.clapVolume);
 		log::info("{} clap sounds loaded", claps);
-	}
-
-	constexpr std::uint32_t kSaveID = 0x46484656;      // "FHFV"
-	constexpr std::uint32_t kComingRecord = 0x434F4D45;  // "COME"
-
-	void OnSave(SKSE::SerializationInterface* save)
-	{
-		if (const RE::FormID id = g_comingID)
-			save->WriteRecord(kComingRecord, 1, id);
-	}
-
-	void OnLoad(SKSE::SerializationInterface* save)
-	{
-		std::uint32_t type = 0, version = 0, length = 0;
-		while (save->GetNextRecordInfo(type, version, length)) {
-			RE::FormID id = 0;
-			if (type == kComingRecord && length == sizeof(id) && save->ReadRecordData(id) == sizeof(id) && save->ResolveFormID(id, id))
-				g_releaseID = id;
-		}
-	}
-
-	void OnRevert(SKSE::SerializationInterface*)
-	{
-		g_comingID = 0;
-		g_releaseID = 0;
 	}
 
 	void OnMessage(SKSE::MessagingInterface::Message* message)
@@ -1515,11 +1416,5 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 	}
 	LoadConfig();
 	InstallHooks();
-	if (const auto save = SKSE::GetSerializationInterface()) {
-		save->SetUniqueID(kSaveID);
-		save->SetSaveCallback(OnSave);
-		save->SetLoadCallback(OnLoad);
-		save->SetRevertCallback(OnRevert);
-	}
 	return SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 }
