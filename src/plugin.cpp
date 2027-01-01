@@ -14,12 +14,10 @@
 
 #include "ClapSound.h"
 #include "HighFiveConfig.h"
-#include "Praise.h"
 
 #include <atomic>
 #include <format>
 #include <fstream>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -615,179 +613,7 @@ namespace
 		return true;
 	}
 
-	// ------------------------------------------------------------ voice
-
-	bool SayTopic(RE::Actor* follower, RE::TESTopic* topic)
-	{
-		const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-		const auto policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
-		if (!policy)
-			return false;
-		const auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(follower->GetFormType()), follower);
-		const auto args = RE::MakeFunctionArguments(static_cast<RE::TESTopic*>(topic), static_cast<RE::Actor*>(nullptr), false);
-		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
-		log::info("Voice line from topic {:08X}", topic->GetFormID());
-		return vm->DispatchMethodCall(handle, "ObjectReference", "Say", args, callback);
-	}
-
-	bool CanSay(const RE::TESTopicInfo* line, RE::Actor* follower, RE::PlayerCharacter* player)
-	{
-		// Unconditioned lines have no voice check, so there may be no audio for this follower.
-		return line && line->objConditions.head && line->objConditions.IsTrue(follower, player);
-	}
-
-	// Has the follower say one of the game's own lines of this kind, if their voice has one that fits.
-	bool Speak(RE::Actor* follower, RE::PlayerCharacter* player, RE::DIALOGUE_DATA::Subtype kind)
-	{
-		static std::map<RE::DIALOGUE_DATA::Subtype, std::vector<RE::TESTopic*>> topics;
-		if (!g_config.voice)
-			return false;
-		auto& list = topics[kind];
-		if (list.empty()) {
-			if (const auto data = RE::TESDataHandler::GetSingleton())
-				for (const auto topic : data->GetFormArray<RE::TESTopic>())
-					if (topic && topic->data.subtype.get() == kind && topic->numTopicInfos > 0 && topic->topicInfos)
-						list.push_back(topic);
-			std::ranges::sort(list, [](const auto* a, const auto* b) { return a->GetPriority() > b->GetPriority(); });
-		}
-		RE::TESTopic* pick = nullptr;
-		for (const auto topic : list) {
-			if (topic->ownerQuest && !topic->ownerQuest->IsRunning())
-				continue;
-			for (std::uint32_t i = 0; i < topic->numTopicInfos && !pick; ++i) {
-				if (CanSay(topic->topicInfos[i], follower, player))
-					pick = topic;
-			}
-			if (pick)
-				break;
-		}
-		if (!pick) {
-			log::info("No fitting voice line among {} topics", list.size());
-			return false;
-		}
-		return SayTopic(follower, pick);
-	}
-
-	// Finds lines that suit a high five by reading what this follower could say. Only everyday chatter is
-	// considered, never quest dialogue. The search is spread over the frames while the hand is up.
-	class Praise
-	{
-	public:
-		static void Scan(RE::Actor* follower, RE::PlayerCharacter* player)
-		{
-			if (!g_config.voice)
-				return;
-			const auto id = follower->GetFormID();
-			if (id != owner) {
-				owner = id;
-				next = 0;
-				line = 0;
-				logged = 0;
-				tally.clear();
-				if (topics.empty())
-					Collect();
-			}
-			int checks = 400, reads = 4;
-			while (next < topics.size() && checks > 0 && reads > 0) {
-				const auto topic = topics[next];
-				if (!topic->ownerQuest || topic->ownerQuest->IsRunning()) {
-					for (; line < topic->numTopicInfos && checks > 0 && reads > 0; ++line, --checks) {
-						const auto info = topic->topicInfos[line];
-						if (!CanSay(info, follower, player))
-							continue;
-						--reads;
-						Read(topic, info, follower);
-					}
-					if (line < topic->numTopicInfos)
-						return;  // carry on next frame
-				}
-				line = 0;
-				if (++next == topics.size())
-					Report(follower);
-			}
-		}
-
-		// The game picks the line within a topic, so only use topics where most of the choices fit.
-		static void Say(RE::Actor* follower, RE::PlayerCharacter* player, unsigned roll)
-		{
-			if (!g_config.voice || follower->GetFormID() != owner)
-				return;
-			std::vector<RE::TESTopic*> fits;
-			for (const auto& [topic, count] : tally) {
-				if (count.good * 10 < count.total * 6)
-					continue;
-				for (std::uint32_t i = 0; i < topic->numTopicInfos; ++i) {
-					if (CanSay(topic->topicInfos[i], follower, player)) {
-						fits.push_back(topic);
-						break;
-					}
-				}
-			}
-			if (fits.empty())
-				log::info("No line suits a high five, staying quiet");
-			else
-				SayTopic(follower, fits[roll % fits.size()]);
-		}
-
-	private:
-		struct Count
-		{
-			int good{ 0 }, total{ 0 };
-		};
-
-		static void Collect()
-		{
-			using enum RE::DIALOGUE_DATA::Subtype;
-			const auto data = RE::TESDataHandler::GetSingleton();
-			if (!data)
-				return;
-			for (const auto topic : data->GetFormArray<RE::TESTopic>()) {
-				if (!topic || !topic->topicInfos)
-					continue;
-				const auto kind = topic->data.subtype.get();
-				if (kind == kCombatToNormal || kind == kHello || kind == kIdle || kind == kObserveCombat || kind == kAllyKilled || kind == kTaunt)
-					topics.push_back(topic);
-			}
-		}
-
-		static void Read(RE::TESTopic* topic, RE::TESTopicInfo* info, RE::Actor* follower)
-		{
-			auto&      count = tally[topic];
-			auto       item = info->GetDialogueData(follower);  // not const: the list has no working const iterator
-			++count.total;
-			for (const auto response : item.responses) {
-				const char* text = response ? response->text.c_str() : nullptr;
-				if (!text)
-					continue;
-				const bool fits = hf::SoundsPleased(text);
-				if (logged < 150) {
-					++logged;
-					log::info("  {} \"{}\" ({:08X})", fits ? "suits: " : "line:  ", text, topic->GetFormID());
-				}
-				if (fits) {
-					++count.good;
-					break;
-				}
-			}
-		}
-
-		static void Report(RE::Actor* follower)
-		{
-			int lines = 0, good = 0;
-			for (const auto& [topic, count] : tally) {
-				lines += count.total;
-				good += count.good;
-			}
-			log::info("{} has {} everyday lines, {} suit a high five", follower->GetName(), lines, good);
-		}
-
-		static inline RE::FormID                      owner{ 0 };
-		static inline std::vector<RE::TESTopic*>      topics;
-		static inline std::size_t                     next{ 0 };
-		static inline std::uint32_t                   line{ 0 };
-		static inline int                             logged{ 0 };
-		static inline std::map<RE::TESTopic*, Count>  tally;
-	};
+	// ------------------------------------------------------------ every frame
 
 	void Tick(RE::PlayerCharacter* player, float dt)
 	{
@@ -795,7 +621,6 @@ namespace
 		static bool        testing = false;   // this attempt came from the test key
 		static float       waited = 0.0f;
 		static bool        checkPlayer = false;
-		static bool        afterFight = false;
 		static std::string lastWhy;
 		static std::mt19937 random{ std::random_device{}() };
 		if (dt <= 0.0f)
@@ -828,7 +653,6 @@ namespace
 
 		RE::NiPointer<RE::Actor> follower;
 		if (phase == hf::Phase::kWaiting) {
-			afterFight = !testing;
 			std::string why;
 			follower = NearestFollower(player, why);
 			if (const char* mine = PlayerBlocker(player))
@@ -973,7 +797,6 @@ namespace
 		if (phase == hf::Phase::kIdle) {
 			g_followerID = 0;
 			testing = false;
-			afterFight = false;
 			waited = 0.0f;
 			lastWhy.clear();
 			const std::scoped_lock l(g_lock);
@@ -981,10 +804,7 @@ namespace
 			g_followerBody.reset();
 		}
 
-		// While the hand is up there is time to look for something nice to say.
-		if (phase == hf::Phase::kOffer && follower) {
-			Praise::Scan(follower.get(), player);
-		}
+		// One frame after contact, record whether the arm obeyed.
 		if (checkPlayer) {
 			checkPlayer = false;
 			LogHandError("Player", player, playerGoal);
@@ -999,8 +819,6 @@ namespace
 		case hf::Event::kOffered:
 			g_playerPoses = g_followerPoses = 0;
 			Say("Your follower holds up a hand.");
-			if (follower && !(afterFight && Speak(follower.get(), player, RE::DIALOGUE_DATA::Subtype::kCombatToNormal)))
-				Speak(follower.get(), player, RE::DIALOGUE_DATA::Subtype::kHello);
 			break;
 		case hf::Event::kContact:
 			checkPlayer = true;
@@ -1011,8 +829,6 @@ namespace
 				RE::PlaySound(g_config.sound.c_str());
 			else
 				clap::Play(static_cast<unsigned>(random()));
-			if (follower)
-				Praise::Say(follower.get(), player, static_cast<unsigned>(random()));
 			break;
 		case hf::Event::kMissed:
 			Say("Missed!");

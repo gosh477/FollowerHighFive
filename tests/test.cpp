@@ -1,6 +1,5 @@
 // Runs without the game: g++ -std=c++20 -I../src test.cpp && ./a.out
 #include "../src/HighFiveConfig.h"
-#include "../src/Praise.h"
 #include <cstdio>
 #include <random>
 #include <sstream>
@@ -281,14 +280,6 @@ void TestGuided()
 	Check(stuck.took && stuck.seconds < 2.0f, "gives control back if something blocks the way");
 }
 
-void TestPraise()
-{
-	for (const char* s : { "Well done!", "Ha! Too easy.", "That was fun.", "You fight well, friend.", "Not bad." })
-		Check(SoundsPleased(s), s);
-	for (const char* s : { "Will do.", "What do you need?", "I have nothing to say.", "", "Shall we go?", "That's not good.", "Sorry, not bad news I hope.", "Alduin's victory nears!", "Hall of the Dead.", "Haha, got any gold?" })
-		Check(!SoundsPleased(s), s);
-}
-
 void TestConfig()
 {
 	Config             c;
@@ -303,7 +294,6 @@ int main()
 	TestSequence();
 	TestFingers();
 	TestGuided();
-	TestPraise();
 	TestConfig();
 	std::printf("%d checks, %d failed\n", checks, fails);
 	return fails != 0;

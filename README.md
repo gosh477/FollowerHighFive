@@ -1,4 +1,4 @@
-# Follower High Five 0.2.2
+# Follower High Five 0.2.3
 
 DD2-style high fives for Skyrim SE/AE (made for 1.6.1170). Third person only.
 After a fight a follower raises a hand. Run past or walk up and your arm swings to meet it.
@@ -39,7 +39,6 @@ Install the result with your mod manager. The layout is `SKSE/Plugins/FollowerHi
 - `src/HighFiveMath.h`: arm IK
 - `src/HighFive.h`: when to offer, swing and release
 - `src/plugin.cpp`: hooks into Skyrim
-- `src/Praise.h`: judges which voice lines suit a high five
 - `src/ClapSound.cpp`: plays the clap
 - `tools/make_clap.py`: generates the clap sounds
 - `tests/test.cpp`: runs without the game: `g++ -std=c++20 tests/test.cpp`

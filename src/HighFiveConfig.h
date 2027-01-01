@@ -20,7 +20,6 @@ namespace hf
 		float         walkInput{ 0.5f };  // how far the stand-in stick is pushed
 		float         clapVolume{ 0.8f };
 		bool          openHand{ true };
-		bool          voice{ true };
 		std::string   sound;
 	};
 
@@ -69,7 +68,6 @@ namespace hf
 			number("fWalkInput", c.walkInput, 0.2f, 1);
 			number("fClapVolume", c.clapVolume, 0, 1);
 			flag("bOpenHand", c.openHand);
-			flag("bVoice", c.voice);
 			number("fCameraShake", c.cameraShake, 0, 2);
 			float key_ = static_cast<float>(c.testKey), stage = static_cast<float>(c.applyStage);
 			number("iTestKey", key_, 0, 255);
