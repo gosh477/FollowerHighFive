@@ -14,6 +14,7 @@
 
 #include "ClapSound.h"
 #include "HighFiveConfig.h"
+#include "InputRoute.h"
 
 #include <atomic>
 #include <format>
@@ -42,6 +43,11 @@ namespace
 	std::atomic<bool>        g_forced{ false };
 	std::atomic<bool>        g_steering{ false };  // the guided walk has the controls
 	hf::Vec3                 g_steerDir;           // main thread only
+	struct StickPush
+	{
+		float x{ 0 }, y{ 0 };
+	};
+	std::atomic<StickPush>   g_stick;              // read by the input thread
 	bool                     g_wasRunning{ true };
 	bool                     g_canSteer{ false };
 	hf::Turner               g_turner;
@@ -447,6 +453,13 @@ namespace
 	// The guided walk works by standing in for the player's own input. Movement keys are held back and an
 	// analog stick push toward the lane is fed in instead, before the game or any other mod sees the events.
 	// Movement mods rebuild the direction from these events, so changing it any later gets undone.
+	// Turns the direction to walk into a stick push, which is relative to the camera.
+	void AimStick()
+	{
+		if (const auto forward = CameraForward())
+			g_stick = StickPush{ hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 })) * g_config.walkInput, hf::Dot(g_steerDir, *forward) * g_config.walkInput };
+	}
+
 	struct InputHook
 	{
 		using Source = RE::BSTEventSource<RE::InputEvent*>;
@@ -485,9 +498,7 @@ namespace
 			return names && (name == names->forward || name == names->back || name == names->strafeLeft || name == names->strafeRight);
 		}
 
-		// device matters: mods such as Auto Input Switch flip the whole game between mouse and gamepad by the
-		// device of the last event. A "gamepad" push while the mouse moves makes the camera snap up or down.
-		static RE::ThumbstickEvent* Stick(float x, float y, RE::INPUT_DEVICE device)
+		static RE::ThumbstickEvent* Stick(float x, float y)
 		{
 			alignas(RE::ThumbstickEvent) static std::byte memory[sizeof(RE::ThumbstickEvent)]{};
 			const auto stick = reinterpret_cast<RE::ThumbstickEvent*>(memory);
@@ -498,37 +509,51 @@ namespace
 				stick->eventType = RE::INPUT_EVENT_TYPE::kThumbstick;
 			}
 			const auto names = RE::UserEvents::GetSingleton();
-			stick->Init(RE::ThumbstickEvent::InputType::kLeftThumbstick, device, x, y, names ? names->move : RE::BSFixedString("Move"));
+			stick->Init(RE::ThumbstickEvent::InputType::kLeftThumbstick, RE::INPUT_DEVICE::kGamepad, x, y, names ? names->move : RE::BSFixedString("Move"));
 			stick->next = nullptr;
 			return stick;
 		}
 
+		// An empty key event. It does nothing except show that the keyboard is in use again.
+		static RE::InputEvent* KeyboardNudge()
+		{
+			static RE::ButtonEvent* nudge = RE::ButtonEvent::Create(RE::INPUT_DEVICE::kKeyboard, "", 0xFF, 0.0f, 0.0f);
+			if (nudge)
+				nudge->next = nullptr;
+			return nudge;
+		}
+
+		static hf::EventKind Describe(RE::InputEvent* event)
+		{
+			hf::EventKind kind;
+			kind.mouseMove = event->GetEventType() == RE::INPUT_EVENT_TYPE::kMouseMove;
+			if (IsMovement(event)) {
+				const auto button = event->AsButtonEvent();
+				kind.moveStick = !button;
+				kind.movementKey = button != nullptr;
+				kind.directionKey = button && IsDirectionKey(event);
+				kind.pressed = button && button->IsPressed();
+			}
+			return kind;
+		}
+
+		// Note: the game may call this from a different thread than the player update.
 		static void Dispatch(Source* source, RE::InputEvent* const* events)
 		{
-			static bool walking = false;
-			const bool  steer = g_steering;
-			if (!steer && !walking) {
+			static hf::WalkStages stages;
+			static bool           onGamepad = false;
+			const auto            stage = stages.Next(g_steering);
+			if (stage == hf::Stage::kOff) {
 				original(source, events);
 				return;
 			}
-			const bool first = steer && !walking;
-			walking = steer;
-
-			// Match whatever the player is really using.
-			static auto device = RE::INPUT_DEVICE::kKeyboard;
-			if (first) {
-				device = g_config.stickAsGamepad ? RE::INPUT_DEVICE::kGamepad : RE::INPUT_DEVICE::kKeyboard;
+			if (stage == hf::Stage::kStart) {
+				onGamepad = false;
 				for (auto e = events ? *events : nullptr; e; e = e->next)
-					if (e->GetDevice() == RE::INPUT_DEVICE::kGamepad)
-						device = RE::INPUT_DEVICE::kGamepad;
-				log::info("Steering as {}", device == RE::INPUT_DEVICE::kGamepad ? "gamepad" : "keyboard");
+					onGamepad = onGamepad || e->GetDevice() == RE::INPUT_DEVICE::kGamepad;
 			}
 
-			RE::ThumbstickEvent* stick = Stick(0.0f, 0.0f, device);  // centred once at the end, so nothing keeps walking
-			if (const auto forward = CameraForward(); steer && forward)
-				stick = Stick(hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 })) * g_config.walkInput, hf::Dot(g_steerDir, *forward) * g_config.walkInput, device);
-
-			// Relink the list without the player's movement, and put everything back afterwards.
+			// Relink the list the way we want it, and put everything back afterwards.
 			struct Undo
 			{
 				RE::InputEvent*  event;
@@ -538,41 +563,43 @@ namespace
 			};
 			static std::vector<Undo> undo;
 			undo.clear();
-			RE::InputEvent*  head = nullptr;
-			RE::InputEvent** link = &head;
 			for (auto e = events ? *events : nullptr; e; e = e->next)
 				undo.push_back({ e, e->next, nullptr, 0.0f, 0.0f });
+
+			RE::InputEvent*  head = nullptr;
+			RE::InputEvent** link = &head;
+			const auto       append = [&](RE::InputEvent* event) {
+				*link = event;
+				link = &event->next;
+			};
+			if (stage == hf::Stage::kEnd)
+				append(Stick(0.0f, 0.0f));  // first, so a real stick or key after it wins
 			for (auto& u : undo) {
-				const auto button = u.event->AsButtonEvent();
-				const bool pressed = button && button->IsPressed();
-				// Key releases always go through, so no mod is left thinking a key is still down.
-				if (IsMovement(u.event) && (pressed || !button)) {
-					if (steer && !first)
-						continue;
-					if (!button) {
-						if (steer)
-							continue;
-					} else if (steer || IsDirectionKey(u.event)) {
-						// First frame: report held keys as let go. Last frame: report direction keys as
-						// freshly pressed, so walking on works without pressing them again.
-						auto& data = button->GetRuntimeData();
-						u.changed = button;
-						u.value = data.value;
-						u.held = data.heldDownSecs;
-						data.value = steer ? 0.0f : data.value;
-						data.heldDownSecs = steer ? std::max(data.heldDownSecs, 0.01f) : 0.0f;
+				const auto route = hf::RouteEvent(Describe(u.event), stage, onGamepad);
+				if (route == hf::Route::kDrop)
+					continue;
+				if (route != hf::Route::kKeep) {
+					u.changed = u.event->AsButtonEvent();
+					auto& data = u.changed->GetRuntimeData();
+					u.value = data.value;
+					u.held = data.heldDownSecs;
+					if (route == hf::Route::kAsReleased) {
+						data.value = 0.0f;
+						data.heldDownSecs = std::max(data.heldDownSecs, 0.01f);
+					} else {
+						data.heldDownSecs = 0.0f;
 					}
 				}
-				*link = u.event;
-				link = &u.event->next;
+				append(u.event);
 			}
-			// On the last frame a real stick, if there is one, comes after ours and wins.
-			if (steer) {
-				*link = stick;
-			} else {
-				stick->next = head;
-				head = stick;
+			if (stage == hf::Stage::kStart || stage == hf::Stage::kWalk) {
+				const auto push = g_stick.load();
+				append(Stick(push.x, push.y));
+			} else if (stage == hf::Stage::kEnd && !onGamepad) {
+				if (const auto nudge = KeyboardNudge())
+					append(nudge);
 			}
+			*link = nullptr;
 			original(source, &head);
 			for (auto& u : undo) {
 				u.event->next = u.next;
@@ -777,6 +804,8 @@ namespace
 		static hf::Vec3 steerLast, steerPrevious, followerFrom;
 		static float    tiltLast = 0.0f, tiltJump = 0.0f;  // biggest up or down camera move in one frame
 		static float    followerAngle = 0.0f;
+		if (steer)
+			AimStick();
 		if (steer && !g_steering) {
 			if (const auto controls = RE::PlayerControls::GetSingleton())
 				g_wasRunning = controls->data.running;

@@ -18,7 +18,6 @@ namespace hf
 		bool          messages{ true };
 		float         cameraShake{ 0.15f };
 		float         walkInput{ 0.5f };  // how far the stand-in stick is pushed
-		bool          stickAsGamepad{ false };
 		float         clapVolume{ 0.8f };
 		bool          openHand{ true };
 		std::string   sound;
@@ -67,7 +66,6 @@ namespace hf
 			number("fExitFeet", c.play.exitFeet, 0, 10);
 			number("fLaneOffset", c.play.laneOffset, 35, 80);
 			number("fWalkInput", c.walkInput, 0.2f, 1);
-			flag("bStickAsGamepad", c.stickAsGamepad);
 			number("fClapVolume", c.clapVolume, 0, 1);
 			flag("bOpenHand", c.openHand);
 			number("fCameraShake", c.cameraShake, 0, 2);

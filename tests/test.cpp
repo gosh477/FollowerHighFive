@@ -1,5 +1,6 @@
 // Runs without the game: g++ -std=c++20 -I../src test.cpp && ./a.out
 #include "../src/HighFiveConfig.h"
+#include "../src/InputRoute.h"
 #include <cstdio>
 #include <random>
 #include <sstream>
@@ -280,6 +281,44 @@ void TestGuided()
 	Check(stuck.took && stuck.seconds < 2.0f, "gives control back if something blocks the way");
 }
 
+// Plays whole walks through a stand-in for Auto Input Switch, with the mouse moving on every frame.
+void TestInput()
+{
+	for (int held = 0; held < 2; ++held)
+		for (int release = -1; release < 40; ++release) {
+			WalkStages stages;
+			bool gamepadMode = false, wDown = held, sawStick = false, centred = true;
+			int  lostMouse = 0;
+			for (int frame = 0; frame < 50; ++frame) {
+				const bool steering = frame >= 10 && frame < 30;
+				const auto stage = stages.Next(steering);
+				bool mouse = false, before = gamepadMode;
+				auto device = [&](bool pad) { gamepadMode = pad; before = before || pad; };
+				if (stage == Stage::kEnd) { device(true); centred = true; }
+				// mouse move
+				if (RouteEvent({ .mouseMove = true }, stage, false) == Route::kKeep) { mouse = true; device(false); }
+				else ++lostMouse;
+				// W key: held until the release frame
+				if (held && (release < 0 || frame <= release)) {
+					const bool up = frame == release;
+					const auto r = RouteEvent({ .movementKey = true, .directionKey = true, .pressed = !up }, stage, false);
+					if (r == Route::kKeep) wDown = !up;
+					if (r == Route::kAsReleased) wDown = false;
+					if (r == Route::kAsPressed) wDown = true;
+					if (r != Route::kDrop) device(false);
+				}
+				if (stage == Stage::kStart || stage == Stage::kWalk) { device(true); sawStick = true; centred = false; }
+				if (stage == Stage::kEnd) device(false);
+				Check(!(mouse && before), "mouse movement never arrives in gamepad mode");
+				if (steering) Check(!wDown, "movement keys count as let go during the walk");
+			}
+			Check(sawStick && centred && !gamepadMode, "ends centred, on keyboard and mouse");
+			Check(wDown == (held && release < 0), "W is down afterwards only if it is really held");
+			Check(lostMouse <= 20 + 3, "mouse comes straight back");
+		}
+	Check(RouteEvent({ .mouseMove = true }, Stage::kWalk, true) == Route::kKeep, "gamepad players are left alone");
+}
+
 void TestConfig()
 {
 	Config             c;
@@ -294,6 +333,7 @@ int main()
 	TestSequence();
 	TestFingers();
 	TestGuided();
+	TestInput();
 	TestConfig();
 	std::printf("%d checks, %d failed\n", checks, fails);
 	return fails != 0;
