@@ -247,8 +247,7 @@ namespace
 			const auto base = FindBelow(arm.hand, fingers[i][0]);
 			const auto mid = FindBelow(base, fingers[i][1]);
 			const auto tip = FindBelow(mid, fingers[i][2]);
-			// Only the usual layout. Anything else keeps its animated fingers.
-			if (!tip || base->parent != arm.hand || mid->parent != base || tip->parent != mid)
+			if (!tip)
 				continue;
 			rig.bone[Rig::kFingers + i * 3] = base;
 			rig.bone[Rig::kFingers + i * 3 + 1] = mid;
@@ -329,10 +328,12 @@ namespace
 			const auto tip = rig.bone[Rig::kFingers + i * 3 + 2];
 			if (!base)
 				continue;
-			const auto open = hf::OpenFinger({ From(base->local), From(mid->local), From(tip->local) }, palm, fan[i], weight * 0.92f);
-			SetRotation(base, open.base.rot);
-			SetRotation(mid, open.mid.rot);
-			SetRotation(tip, open.tip.rot);
+			// Like the arm, fingers can have extra bones in between on custom skeletons.
+			const auto hand = rig.bone[Rig::kHand];
+			const auto open = hf::OpenFinger({ RelativeTo(hand, base), RelativeTo(base, mid), RelativeTo(mid, tip) }, palm, fan[i], weight * 0.92f);
+			SetRotation(base, RelativeTo(hand, base->parent).rot.Transpose() * open.base.rot);
+			SetRotation(mid, RelativeTo(base, mid->parent).rot.Transpose() * open.mid.rot);
+			SetRotation(tip, RelativeTo(mid, tip->parent).rot.Transpose() * open.tip.rot);
 		}
 	}
 
@@ -518,6 +519,15 @@ namespace
 		const auto hand = bones->arm.parent * bones->arm.upper * bones->arm.fore * bones->arm.hand;
 		const auto palm = hand * hf::MeasurePalm(bones->arm).centre;
 		const auto drawn = From(bones->hand->previousWorld) * hf::MeasurePalm(bones->arm).centre;
+		const auto rig = GatherRig(*bones);
+		int        fingers = 0;
+		bool       extra = false;
+		for (int i = 0; i < 4; ++i) {
+			const auto base = rig.bone[Rig::kFingers + i * 3], mid = rig.bone[Rig::kFingers + i * 3 + 1], tip = rig.bone[Rig::kFingers + i * 3 + 2];
+			fingers += base ? 1 : 0;
+			extra = extra || (base && (base->parent != bones->hand || mid->parent != base || tip->parent != mid));
+		}
+		log::info("{} hand: {} of 4 fingers found{}", who, fingers, extra ? ", with extra bones in between" : "");
 		log::info("{} palm is {:.1f} units from its target, {:.1f} when last drawn (hook calls: player {}, follower {})",
 			who, hf::Length(palm - goal.point), hf::Length(drawn - goal.point), g_playerPoses.load(), g_followerPoses.load());
 	}

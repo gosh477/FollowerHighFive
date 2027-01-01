@@ -220,6 +220,32 @@ void TestUpperBody()
 		const Vec3 v{ 0.3f, -0.5f, 0.8f };
 		Check(Length(got * v - want * v) < 1e-3f, "world turns survive the trip through the parent");
 	}
+	// No pose may bend the wrist past comfort or bring the hand up against the head or neck.
+	for (const Key& k : { keys::kReady, keys::kPull, keys::kSweep, keys::kRest })
+		for (float scale : { 0.92f, 1.0f, 1.08f }) {
+			Arm        a = LeftArm({}, forward, scale, k.body);
+			const auto p = SolveArm(a, FromKey(k, Facing{}, Vec3{ -17 * scale, 0, 105 * scale }, 46 * scale), 1);
+			a.upper.rot = p.upper; a.fore.rot = p.fore; a.hand.rot = p.hand;
+			const Xform fo = a.parent * a.upper * a.fore, ha = fo * a.hand;
+			const Vec3  tip = ha * (a.middle * 2.0f);
+			Check(p.reached, "pose is in reach");
+			Check(Dot(Normalize(ha.pos - fo.pos), Normalize(tip - ha.pos)) > 0.7f, "wrist bends less than 45 degrees");
+			Check(Length(tip - Vec3{ 0, 4, 126 } * scale) > 32 * scale, "hand stays clear of the head");
+			Check(Length(tip - Vec3{ 0, 2, 112 } * scale) > 32 * scale, "hand stays clear of the neck");
+		}
+	// Fingers on a skeleton with extra bones in between, the way plugin.cpp unpacks them.
+	for (int i = 0; i < 2000; ++i) {
+		const Arm  a = MakeArm({}, 0, 1, true);
+		const Palm palm = MeasurePalm(a);
+		const Vec3 bone = Normalize(Vec3{ R(-1, 1), R(-1, 1), R(-1, 1) });
+		const Mat3 lie = RotationBetween(bone, Normalize(a.middle));
+		const Xform gapA{ RandRot(), {}, 1 }, gapB{ RandRot(), {}, 1 };
+		const Xform baseRel{ lie * AxisAngle(AnyPerp(bone), 0.8f), a.middle, 1 }, midRel{ AxisAngle(AnyPerp(bone), 0.9f), bone * 3.0f, 1 }, tipRel{ AxisAngle(AnyPerp(bone), 0.7f), bone * 2.0f, 1 };
+		const Finger f = OpenFinger({ baseRel, midRel, tipRel }, palm, 0, 1);
+		const Xform  base = gapA * Xform{ gapA.rot.Transpose() * f.base.rot, {}, 1 };
+		const Xform  mid = base * gapB * Xform{ gapB.rot.Transpose() * f.mid.rot, {}, 1 };
+		Check(Dot(mid.rot * bone, palm.basis * Vec3{ 0, 1, 0 }) > 0.999f, "fingers straighten through extra bones");
+	}
 	// The body always comes back to rest, at any frame rate.
 	for (float fps : { 20.f, 60.f, 240.f }) {
 		Performer p;

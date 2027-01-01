@@ -47,10 +47,10 @@ namespace hf
 	namespace keys
 	{
 		//                         forward left  up        palm                 fingers                elbow              twist lean shrug nod
-		inline constexpr Key kReady{ { 23, 18, -15 }, { 1, 0, 0.1f }, { 0.15f, 1, 0.15f }, { -0.5f, 0.2f, -1 }, { 4, 1, 2, 0 } };
-		inline constexpr Key kPull{ { -8, 34, -14 }, { 1, 0.1f, 0 }, { -0.1f, 1, 0.05f }, { -0.7f, 0.1f, -1 }, { 22, -3, 8, 0 } };
-		inline constexpr Key kSweep{ { 25, -5, 3 }, { 0.35f, -1, 0 }, { 0.1f, -0.35f, 1 }, { -0.1f, 0.6f, -1 }, { -16, 6, 1, 0 } };
-		inline constexpr Key kRest{ { 21, -22, 5 }, { -0.9f, -0.35f, 0 }, { 0.15f, -0.85f, 0.5f }, { -0.1f, 0.6f, -1 }, { -17, 5, 0, 0 } };
+		inline constexpr Key kReady{ { 14, 32, -17 }, { 1, -0.35f, 0.05f }, { 0.35f, 1, 0.1f }, { -0.2f, -0.3f, -1 }, { 6, 1, 2, 0 } };
+		inline constexpr Key kPull{ { -10, 35, -14 }, { 1, 0.1f, 0 }, { -0.1f, 1, 0.05f }, { -0.7f, 0.1f, -1 }, { 24, -3, 8, 0 } };
+		inline constexpr Key kSweep{ { 29, 0, 1 }, { 0.35f, -1, 0 }, { 0.25f, -0.3f, 1 }, { -0.1f, 0.6f, -1 }, { -15, 6, 1, 0 } };
+		inline constexpr Key kRest{ { 31, -12, -6 }, { -0.75f, -0.65f, 0 }, { 0.3f, -0.6f, 0.75f }, { 0, 0.7f, -1 }, { -15, 5, 0, 0 } };
 		inline constexpr BodyPose kSmack{ -10, 7, 4, 0 };
 	}
 
