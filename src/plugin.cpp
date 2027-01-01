@@ -49,6 +49,8 @@ namespace
 	std::atomic<bool>        g_called{ false };    // key: you raise yours
 	std::atomic<int>         g_capture{ 0 };       // the menu is waiting for a new key: 1 = raise hand, 2 = follower
 	std::atomic<bool>        g_captured{ false };  // it got one, so save
+	std::atomic<RE::FormID>  g_comingID{ 0 };      // follower who has been told to come over
+	std::atomic<RE::FormID>  g_releaseID{ 0 };     // the same, from a loaded save
 	std::atomic<long long>   g_menuDrawn{ 0 };     // when the menu page was last on screen, in ms
 	std::atomic<bool>        g_steering{ false };  // the guided walk has the controls
 	hf::Vec3                 g_steerDir;           // main thread only
@@ -547,28 +549,81 @@ namespace
 		return vm->DispatchMethodCall(object, name, RE::MakeFunctionArguments(std::move(args)...), nothing);
 	}
 
-	// Brings the follower over to the player: a jog, then a walk for the last few steps. Each request ends by
-	// itself, so there is nothing to clean up. Asked again if their AI stops them or the player moves off.
-	void WalkOver(RE::Actor* follower, RE::PlayerCharacter* player, float speed, float dt, bool first)
+	// Brings the follower over to the player.
+	//
+	// The game's "keep this offset from that actor" order with no offset at all simply means "go to them". It
+	// outranks the follow package, which plain path requests do not. Unlike those it lasts until it is taken
+	// back, so Stop() must follow, and OnSave below covers a save made in between.
+	class WalkOver
 	{
-		static hf::Vec3 goal;
-		static float    sinceAsked = 0.0f, stalled = 0.0f;
-		static bool     closeBy = false;
-		const auto      here = From(player->GetPosition());
-		const float     distance = hf::Length(here - From(follower->GetPosition()));
-		const bool      nowClose = distance < (closeBy ? 260.0f : 220.0f);
-		sinceAsked += dt;
-		stalled = speed < 20.0f ? stalled + dt : 0.0f;
-		const bool ask = first || nowClose != closeBy || (sinceAsked > 0.4f && hf::Length(here - goal) > 70.0f) || (sinceAsked > 0.6f && stalled > 0.4f);
-		if (!ask)
-			return;
-		const bool ok = CallActorScript(follower, "PathToReference", static_cast<RE::TESObjectREFR*>(player), nowClose ? 0.35f : 1.0f);
-		if (first)
-			log::info("{} {} units away", ok ? "Follower is coming over from" : "Could not ask the follower to come over from", static_cast<int>(distance));
-		closeBy = nowClose;
-		goal = here;
-		sinceAsked = stalled = 0.0f;
-	}
+	public:
+		void Update(RE::Actor* follower, RE::PlayerCharacter* player, float speed, float dt)
+		{
+			const float distance = hf::Length(From(player->GetPosition()) - From(follower->GetPosition()));
+			if (g_comingID != follower->GetFormID()) {
+				Stop();
+				g_comingID = follower->GetFormID();
+				asked = still = total = 0.0f;
+				tries = 0;
+				moving = false;
+				const auto package = follower->GetCurrentPackage();
+				log::info("Asking the follower to come over from {:.0f} units away (package {:08X}, AI {})", distance,
+					package ? package->GetFormID() : 0, follower->IsAIEnabled() ? "on" : "off");
+				Ask(follower, player);
+				return;
+			}
+			asked += dt;
+			total += dt;
+			still = speed < 20.0f ? still + dt : 0.0f;
+			if (!moving && speed > 50.0f) {
+				moving = true;
+				log::info("Follower set off after {:.1f}s, on try {} ({})", total, tries, Method());
+			}
+			// Turning round and setting off takes a moment, so give each try plenty of time.
+			if (asked > 1.6f && still > 1.2f) {
+				log::info("Follower is not moving, {:.0f} units away. Trying again", distance);
+				Ask(follower, player);
+			}
+		}
+
+		// Takes the order back. Safe to call at any time.
+		static void Stop()
+		{
+			if (const RE::FormID id = g_comingID.exchange(0))
+				Clear(RE::TESForm::LookupByID<RE::Actor>(id));
+		}
+
+		static void Clear(RE::Actor* follower)
+		{
+			if (follower && !CallActorScript(follower, "ClearKeepOffsetFromActor"))
+				log::info("Could not release the follower");
+		}
+
+	private:
+		float asked{ 0 }, still{ 0 }, total{ 0 };
+		int   tries{ 0 };
+		bool  moving{ false };
+
+		// Every second try uses the other way of asking, in case a follower mod blocks the first.
+		const char* Method() const { return tries % 2 == 1 ? "keep offset" : "path to player"; }
+
+		void Ask(RE::Actor* follower, RE::PlayerCharacter* player)
+		{
+			++tries;
+			asked = still = 0.0f;
+			bool ok = false;
+			if (tries % 2 == 1) {
+				// Offset and angles are zero. Beyond 200 units they jog, then walk, and stop by themselves at 50.
+				ok = CallActorScript(follower, "KeepOffsetFromActor", static_cast<RE::Actor*>(player), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 200.0f, 50.0f);
+			} else {
+				Clear(follower);
+				ok = CallActorScript(follower, "PathToReference", static_cast<RE::TESObjectREFR*>(player), 0.6f);
+			}
+			if (!ok)
+				log::info("The script engine refused the request ({})", Method());
+		}
+	};
+	WalkOver g_walkOver;
 
 	// How far a hand is from where we put it last frame. Large = another mod or the game moved it.
 	void LogHandError(const char* who, RE::Actor* actor, const hf::PalmGoal& goal)
@@ -1055,12 +1110,20 @@ namespace
 		// Ask the follower to stand still, again each time the AI sets off. Nothing is stored on the actor, so
 		// there is nothing to undo or to end up in a save.
 		static RE::ActorHandle held;
-		static bool            coming = false;
 		if (come && follower) {
 			held = follower->GetHandle();
-			WalkOver(follower.get(), player, followerSpeed, dt, !coming);
+			g_walkOver.Update(follower.get(), player, followerSpeed, dt);
+		} else {
+			WalkOver::Stop();
 		}
-		coming = come;
+		// A game saved while the follower was on the way over still has them coming. Call that off.
+		if (const RE::FormID id = g_releaseID) {
+			if (const auto actor = RE::TESForm::LookupByID<RE::Actor>(id); actor && actor->Is3DLoaded()) {
+				g_releaseID = 0;
+				log::info("This game was saved while a follower was coming over. Letting them go");
+				WalkOver::Clear(actor);
+			}
+		}
 		if (hold && follower) {
 			held = follower->GetHandle();
 			if (follower->IsMoving() || followerSpeed > 15.0f)
@@ -1386,6 +1449,31 @@ namespace
 		log::info("{} clap sounds loaded", claps);
 	}
 
+	constexpr std::uint32_t kSaveID = 0x46484656;      // "FHFV"
+	constexpr std::uint32_t kComingRecord = 0x434F4D45;  // "COME"
+
+	void OnSave(SKSE::SerializationInterface* save)
+	{
+		if (const RE::FormID id = g_comingID)
+			save->WriteRecord(kComingRecord, 1, id);
+	}
+
+	void OnLoad(SKSE::SerializationInterface* save)
+	{
+		std::uint32_t type = 0, version = 0, length = 0;
+		while (save->GetNextRecordInfo(type, version, length)) {
+			RE::FormID id = 0;
+			if (type == kComingRecord && length == sizeof(id) && save->ReadRecordData(id) == sizeof(id) && save->ResolveFormID(id, id))
+				g_releaseID = id;
+		}
+	}
+
+	void OnRevert(SKSE::SerializationInterface*)
+	{
+		g_comingID = 0;
+		g_releaseID = 0;
+	}
+
 	void OnMessage(SKSE::MessagingInterface::Message* message)
 	{
 		switch (message->type) {
@@ -1427,5 +1515,11 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 	}
 	LoadConfig();
 	InstallHooks();
+	if (const auto save = SKSE::GetSerializationInterface()) {
+		save->SetUniqueID(kSaveID);
+		save->SetSaveCallback(OnSave);
+		save->SetLoadCallback(OnLoad);
+		save->SetRevertCallback(OnRevert);
+	}
 	return SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 }
