@@ -424,6 +424,15 @@ namespace
 		return hf::Normalize(forward);
 	}
 
+	// How far the camera looks up or down, in degrees.
+	float CameraTilt()
+	{
+		const auto camera = RE::PlayerCamera::GetSingleton();
+		if (!camera || !camera->cameraRoot)
+			return 0.0f;
+		return std::asin(std::clamp(camera->cameraRoot->world.rotate.GetVectorY().z, -1.0f, 1.0f)) * 57.29578f;
+	}
+
 	// Which way the player is pushing, in world space.
 	hf::Vec3 MoveWish()
 	{
@@ -476,7 +485,9 @@ namespace
 			return names && (name == names->forward || name == names->back || name == names->strafeLeft || name == names->strafeRight);
 		}
 
-		static RE::ThumbstickEvent* Stick(float x, float y)
+		// device matters: mods such as Auto Input Switch flip the whole game between mouse and gamepad by the
+		// device of the last event. A "gamepad" push while the mouse moves makes the camera snap up or down.
+		static RE::ThumbstickEvent* Stick(float x, float y, RE::INPUT_DEVICE device)
 		{
 			alignas(RE::ThumbstickEvent) static std::byte memory[sizeof(RE::ThumbstickEvent)]{};
 			const auto stick = reinterpret_cast<RE::ThumbstickEvent*>(memory);
@@ -487,7 +498,7 @@ namespace
 				stick->eventType = RE::INPUT_EVENT_TYPE::kThumbstick;
 			}
 			const auto names = RE::UserEvents::GetSingleton();
-			stick->Init(RE::ThumbstickEvent::InputType::kLeftThumbstick, RE::INPUT_DEVICE::kGamepad, x, y, names ? names->move : RE::BSFixedString("Move"));
+			stick->Init(RE::ThumbstickEvent::InputType::kLeftThumbstick, device, x, y, names ? names->move : RE::BSFixedString("Move"));
 			stick->next = nullptr;
 			return stick;
 		}
@@ -503,9 +514,19 @@ namespace
 			const bool first = steer && !walking;
 			walking = steer;
 
-			RE::ThumbstickEvent* stick = Stick(0.0f, 0.0f);  // centred once at the end, so nothing keeps walking
+			// Match whatever the player is really using.
+			static auto device = RE::INPUT_DEVICE::kKeyboard;
+			if (first) {
+				device = g_config.stickAsGamepad ? RE::INPUT_DEVICE::kGamepad : RE::INPUT_DEVICE::kKeyboard;
+				for (auto e = events ? *events : nullptr; e; e = e->next)
+					if (e->GetDevice() == RE::INPUT_DEVICE::kGamepad)
+						device = RE::INPUT_DEVICE::kGamepad;
+				log::info("Steering as {}", device == RE::INPUT_DEVICE::kGamepad ? "gamepad" : "keyboard");
+			}
+
+			RE::ThumbstickEvent* stick = Stick(0.0f, 0.0f, device);  // centred once at the end, so nothing keeps walking
 			if (const auto forward = CameraForward(); steer && forward)
-				stick = Stick(hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 })) * g_config.walkInput, hf::Dot(g_steerDir, *forward) * g_config.walkInput);
+				stick = Stick(hf::Dot(g_steerDir, hf::Cross(*forward, { 0, 0, 1 })) * g_config.walkInput, hf::Dot(g_steerDir, *forward) * g_config.walkInput, device);
 
 			// Relink the list without the player's movement, and put everything back afterwards.
 			struct Undo
@@ -754,6 +775,7 @@ namespace
 		static float    steerSeconds = 0.0f;
 		static float    steerWalked = 0.0f, steerAlong = 0.0f;  // distance covered, and how much of it was where we aimed
 		static hf::Vec3 steerLast, steerPrevious, followerFrom;
+		static float    tiltLast = 0.0f, tiltJump = 0.0f;  // biggest up or down camera move in one frame
 		static float    followerAngle = 0.0f;
 		if (steer && !g_steering) {
 			if (const auto controls = RE::PlayerControls::GetSingleton())
@@ -761,6 +783,8 @@ namespace
 			player->GetPlayerFlags().isSprinting = false;
 			steerSeconds = 0.0f;
 			steerWalked = steerAlong = 0.0f;
+			tiltLast = CameraTilt();
+			tiltJump = 0.0f;
 			steerLast = From(player->GetPosition());
 			steerPrevious = g_steerDir;
 			if (follower) {
@@ -777,12 +801,16 @@ namespace
 			ReleaseControls();
 			log::info("Guided walk ended after {:.1f}s. Walked {:.0f} units at {:.0f} per second, {:.0f}% in the steered direction", steerSeconds,
 				steerWalked, steerWalked / std::max(steerSeconds, 0.01f), 100.0f * steerAlong / std::max(steerWalked, 1.0f));
+			log::info("Largest camera tilt in one frame: {:.1f} degrees", std::max(tiltJump, std::fabs(CameraTilt() - tiltLast)));
 			if (follower)
 				log::info("Meanwhile the follower turned {:.0f} degrees and moved {:.0f} units",
 					std::fabs(std::remainder(follower->GetAngleZ() - followerAngle, 6.2831853f)) * 57.29578f, hf::Length(From(follower->GetPosition()) - followerFrom));
 		}
 		if (steer) {
 			steerSeconds += dt;
+			const float tilt = CameraTilt();
+			tiltJump = std::max(tiltJump, std::fabs(tilt - tiltLast));
+			tiltLast = tilt;
 			if (const auto controls = RE::PlayerControls::GetSingleton())
 				controls->data.running = false;
 			const auto here = From(player->GetPosition());
